@@ -1,161 +1,113 @@
-# Narwhal
+<p align="center">
+  <img src="frontend/favicon.svg" width="150" height="150" alt="Narwhal logo">
+</p>
 
-A web file manager for Kubernetes volumes, styled after desktop file managers
-like KDE's Dolphin. The UI is Rust compiled to WebAssembly
-([Leptos](https://leptos.dev)); the backend is a small [Axum](https://github.com/tokio-rs/axum)
-server that confines every operation to one root directory (your PVC).
+<h1 align="center">Narwhal</h1>
 
-One container, one port, ~5 MB image, ~650 KB of gzipped WASM.
+<p align="center">
+  A web file manager for Kubernetes volumes, styled after desktop file managers like KDE's Dolphin.
+</p>
 
-![The column view: one column per folder, with a preview of the selected photo](docs/screenshots/columns.png)
+<p align="center">
+  <strong>Icons, details and Finder-style columns, with Quick Look.</strong><br>
+  <strong>Previews of photos, PDFs, source code and office documents.</strong><br>
+  <strong>Confined to one folder: nothing outside it is reachable.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/amreshh/narwhal/actions/workflows/ci.yaml"><img alt="CI" src="https://github.com/amreshh/narwhal/actions/workflows/ci.yaml/badge.svg?branch=main"></a>
+  <a href="https://github.com/amreshh/narwhal/releases"><img alt="Release" src="https://img.shields.io/github/v/release/amreshh/narwhal?label=release&color=3daee9"></a>
+  <img alt="Rust: axum + Leptos" src="https://img.shields.io/badge/Rust-axum%20%2B%20Leptos-b7410e?logo=rust&logoColor=white">
+  <img alt="For Kubernetes volumes" src="https://img.shields.io/badge/for-Kubernetes%20volumes-326ce5?logo=kubernetes&logoColor=white">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+</p>
+
+<p align="center">
+  One container, one port · a ~5 MB image · ~650 KB of gzipped WASM · documents read in the browser
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/columns.png" alt="The column view: one column per folder, with a preview of the selected photo">
+</p>
+
+## Contents
+
+- [Features](#features)
+- [Try it on your machine](#try-it-on-your-machine)
+- [Run it in Kubernetes](#run-it-in-kubernetes)
+- [Settings](#settings)
+- [Security](#security)
+- [API](#api)
+- [How it works](#how-it-works)
+- [Development](#development)
+- [CI](#ci)
+- [Not done yet](#not-done-yet)
+- [License](#license)
 
 ## Features
 
-- **Places panel** with the volume and its top-level folders (or a fixed list), plus a free-space meter
-- **Breadcrumb location bar** — click a segment to jump, click empty space (or Ctrl+L) to type a path
+### Browsing
+
+- **Places panel** with the volume and its top-level folders (or a fixed list), plus a free-space meter.
+- **Breadcrumb location bar**: click a segment to jump, click empty space (or Ctrl+L) to type a path.
 - **Four view modes** (Ctrl+1–4): Icons (with image thumbnails and a zoom slider), Compact,
   Details (sortable columns), and **Columns**, a macOS Finder–style view:
   - one column per folder from the root down; click a folder and its contents open to the right
-  - selecting a file shows a preview panel with its contents — images, video, audio, PDFs,
-    and the start of text and source files — plus size, dates and Open/Download
+  - selecting a file shows a preview panel with its contents (images, video, audio, PDFs,
+    and the start of text and source files) plus size, dates and Open/Download
   - Left/Right arrows move between columns, Up/Down within one
   - drag a column's edge to resize it (Alt+drag: all columns, double-click: fit the names)
   - drag items onto any folder in any column; right-click works in every column
-- **Quick Look** (Space): a large preview of the selected item — images, video, audio, PDFs,
-  text, office documents — that follows the arrow keys; Space or Esc closes it
-- **Office previews** in the column view and Quick Look: the text of Word documents (doc,
+- **Split view** (F3) with independent history per pane; drag between panes to move, hold Ctrl to copy.
+- **Selection** like a desktop: click, Ctrl+click, Shift+click, arrow keys, Ctrl+A.
+- **Filter bar** (Ctrl+I) and **recursive name search** (Ctrl+F).
+- Hidden files toggle, natural sorting (`file2` before `file10`), light/dark theme from the OS,
+  view preferences remembered per browser, current folder kept in the URL (`#/Photos/2025`).
+- Mouse back/forward buttons work; F1 lists every shortcut.
+
+### Previews
+
+- **Quick Look** (Space): a large preview of the selected item (images, video, audio, PDFs,
+  text, office documents) that follows the arrow keys; Space or Esc closes it.
+- **Source code** in the column view's preview and Quick Look, with syntax highlighting.
+- **Office documents** in the column view and Quick Look: the text of Word documents (doc,
   docx, odt) with headings, lists and tables; the cells of spreadsheets (xls, xlsx, ods) with
   a tab per sheet; the text of each slide of presentations (ppt, pptx, odp). Documents are read
   in the browser, never on the server, and only their beginning is shown (500 rows × 40
-  columns of a sheet)
-- **Split view** (F3) with independent history per pane; drag between panes to move, hold Ctrl to copy
-- **Selection** like a desktop: click, Ctrl+click, Shift+click, arrow keys, Ctrl+A
-- **Trash**: Delete moves items to the Trash (with Undo); restore them to where they were, delete
-  them for good, or empty it. Shift+Delete skips the Trash. Old items are removed after 30 days
+  columns of a sheet).
+
+### Files
+
 - **File operations**: new folder/file, inline rename (F2), cut/copy/paste, delete,
-  upload (button or drag files and folders from your desktop), download, open in a new tab
+  upload (button or drag files and folders from your desktop), download, open in a new tab.
 - **Reliable uploads**: every file is checked against a SHA-256 checksum on the server and only
   appears once it has arrived intact; interrupted, stalled or damaged files are retried automatically
   (also after the network drops for a while). Several files go up in parallel (adjustable), and
-  files added during an upload join its queue.
-  Click the upload bar for each file's state, the speed and time left; any file (or all) can be cancelled there
-- **Filter bar** (Ctrl+I) and **recursive name search** (Ctrl+F)
-- **Properties** dialog with recursive folder size and permissions
-- Hidden files toggle, natural sorting (`file2` before `file10`), light/dark theme from the OS,
-  view preferences remembered per browser, current folder kept in the URL (`#/Photos/2025`)
-- Mouse back/forward buttons work; F1 lists every shortcut
+  files added during an upload join its queue. Click the upload bar for each file's state, the
+  speed and time left; any file (or all) can be cancelled there.
+- **Trash**: Delete moves items to the Trash (with Undo); restore them to where they were, delete
+  them for good, or empty it. Shift+Delete skips the Trash. Old items are removed after 30 days.
+- **Properties** dialog with recursive folder size and permissions.
 
-## Screenshots
+| | | |
+|---|---|---|
+| ![Icons view of a photo folder with thumbnails](docs/screenshots/icons.png) | ![Quick Look showing the Expenses sheet of a workbook](docs/screenshots/quicklook.png) | ![Dark theme: column view previewing a JavaScript file](docs/screenshots/dark.png) |
+| Icons with image thumbnails (the zoom slider is in the status bar) | Quick Look on a spreadsheet, with a tab per sheet | The dark theme, which follows the OS, with a source file in the column view's preview |
 
-Icons with image thumbnails (the zoom slider is in the status bar):
+## Try it on your machine
 
-![Icons view of a photo folder with thumbnails](docs/screenshots/icons.png)
-
-Quick Look on a spreadsheet, with a tab per sheet:
-
-![Quick Look showing the Expenses sheet of a workbook](docs/screenshots/quicklook.png)
-
-The dark theme, which follows the OS, with a source file in the column view's preview:
-
-![Dark theme: column view previewing a JavaScript file](docs/screenshots/dark.png)
-
-## Layout
-
-```
-shared/     serde types used by both sides (Entry, Listing, requests…)
-server/     Axum API + static file serving         → binary `narwhal`
-frontend/   Leptos CSR app built with Trunk        → frontend/dist
-              (src/columns.rs is the column view)
-office/     reads office documents for the previews (used by the frontend)
-deploy/     Kustomize manifests (namespace, PVC, Deployment, Service, Ingress)
-Dockerfile  multi-stage build → scratch runtime image
-```
-
-## Running locally
-
-Requirements: Rust (stable), the `wasm32-unknown-unknown` target and [Trunk](https://trunkrs.dev).
+Each release is published as `ghcr.io/amreshh/narwhal:<version>`; `:0.1` is the newest 0.1.x.
+To browse your Downloads folder at http://localhost:8080:
 
 ```sh
-rustup target add wasm32-unknown-unknown
-cargo install trunk --locked           # or download a release binary
-
-# 1. build the UI once
-cd frontend && trunk build --release && cd ..
-
-# 2. serve a folder of your choice
-NARWHAL_ROOT=$HOME/some-folder NARWHAL_STATIC_DIR=frontend/dist cargo run -p narwhal-server
-# → http://localhost:8080
-```
-
-For UI work with live reload, run the server as above and in another terminal
-`cd frontend && trunk serve` (port 8081; `/api` is proxied to 8080).
-
-Tests: `cargo test -p narwhal-server -p narwhal-shared -p narwhal-office -p narwhal-frontend`
-(path traversal, symlink escape and races, copy/move/rename/delete, Trash, search, naming,
-document formats, text encodings). To check the document readers on your own files:
-`OFFICE_SAMPLES=some/folder cargo test -p narwhal-office samples -- --ignored --nocapture`.
-
-Formatting and lints: `cargo fmt --all && leptosfmt frontend/src` (the second
-formats the markup in `view!` macros; `cargo install leptosfmt`), then
-`cargo clippy -p narwhal-server -p narwhal-shared -p narwhal-office --all-targets` and
-`cargo clippy -p narwhal-frontend --target wasm32-unknown-unknown`.
-
-Fuzzing the document readers (needs nightly Rust and `cargo install cargo-fuzz`):
-`cp Cargo.lock fuzz/ && cargo +nightly fuzz run zip_parts` (targets: `parse`,
-`zip_parts`, `cfb_streams`).
-
-### CI
-
-Every push and pull request runs one pipeline, `ci`:
-
-- **push to `dev`**: the tests, then the image build (`:latest`, to try out)
-- **pull request**: the tests, `lint`, `security`, a short `fuzz` run (when the document
-  readers changed) and GitHub's dependency review side by side, then the image build and
-  a smoke test that starts it and checks `/healthz`, the app's page and the API. Once it
-  passes, the image is pushed for the release (not from forks). A comment on the PR sums
-  up the results, with the dependency review, hadolint and zizmor findings and the smoke
-  test's checks
-- **push to `main`**: the release, with no checks: the branch rules only merge a pull
-  request whose checks passed, up to date with `main`. The image the pull request
-  tested gets the new version set in it (the same layers, nothing rebuilt) and is
-  pushed with the version's tags (built fresh only when there's none), plus a git tag
-  and a GitHub Release whose notes list the merged commits by area
-- **tag `v1.2.3`**: every check, then the image with that version (a manual release)
-
-Changes to only the docs (Markdown files and `docs/`) skip the tests, build and
-release once the rest of the code has passed them. A pull request still runs the
-quick checks, the spell check among them.
-
-| Workflow | What it does |
-| --- | --- |
-| `ci` | The pipeline. Its dependency review fails a pull request that adds a dependency (a crate or an action), or changes one to a version, with a known HIGH/CRITICAL vulnerability, unless a maintainer bypasses it in `.github/dependency-review.yaml` (with a reason). Its `checks` job is the one to require in branch rules |
-| `lint` | rustfmt + leptosfmt, clippy, typos, actionlint, hadolint, kubeconform |
-| `security` | zizmor (workflow security); also weekly |
-| `codeql` | CodeQL code scanning of the Rust code and the workflows, on pull requests to `main`, pushes to `main` and weekly. The branch rules require its results |
-| `fuzz` | Fuzzes the document readers: a minute per target in `ci` when they, their dependencies or the fuzzing changed, 10 minutes weekly |
-| `labeler` | Labels pull requests by the areas of the code they change (`.github/labeler.yaml`); release notes group commits by the same areas |
-
-hadolint and zizmor fail the checks on any finding; their findings are tables in
-the run summary and the PR comment. Code scanning (Security → Code scanning) has
-CodeQL's results, and zizmor's too. Vulnerabilities found later in released
-dependencies show up as Dependabot alerts (GitHub emails you), and Dependabot
-opens a pull request with the fix when there is one. Actions
-are pinned to commits and the Dockerfile's base images to digests; Dependabot
-keeps both up to date.
-
-## Container image
-
-```sh
-docker build -t ghcr.io/amreshh/narwhal:latest .
-
 # Docker: run as your own user so the mounted folder is writable.
 # 127.0.0.1 keeps it off your network: there is no login.
 docker run --rm -p 127.0.0.1:8080:8080 --user "$(id -u):$(id -g)" \
-  -v "$HOME/Downloads:/data" ghcr.io/amreshh/narwhal:latest
+  -v "$HOME/Downloads:/data" ghcr.io/amreshh/narwhal:0.1
 
 # Rootless Podman: map your user to the image's UID 65532 instead
 podman run --rm -p 127.0.0.1:8080:8080 --userns=keep-id:uid=65532,gid=65532 \
-  -v "$HOME/Downloads:/data" ghcr.io/amreshh/narwhal:latest
+  -v "$HOME/Downloads:/data" ghcr.io/amreshh/narwhal:0.1
 ```
 
 The server listens on port **8080** inside the container, so the right-hand side
@@ -163,22 +115,24 @@ of `-p` must be `8080`. On SELinux hosts (Fedora, RHEL) add
 `--security-opt label=disable`, or `:z` on the volume, to let the container read
 the folder.
 
-The runtime image is built `FROM scratch`: just the server (a static musl
-binary) and the frontend, with no operating system files at all (no shell, C
-library, CA certificates or time zone data). Its health check (`narwhal
-healthcheck`, which asks `/healthz`) shows in `docker ps`.
+To build the image yourself:
+
+```sh
+docker build -t narwhal --build-arg NARWHAL_COMMIT="$(git rev-parse HEAD)" .
+```
 
 The build stage needs network access to crates.io and GitHub (Trunk downloads
 `wasm-bindgen` and `wasm-opt` on first use). Multi-arch works with
-`docker buildx build --platform linux/amd64,linux/arm64`.
+`docker buildx build --platform linux/amd64,linux/arm64`. `:latest` is the
+`dev` branch's newest build, to try out what's coming.
 
-## Deploying to Kubernetes
+## Run it in Kubernetes
 
 1. The manifests run a release from GHCR: to upgrade, bump its version in
    `deploy/deployment.yaml`. To run your own build, push it and set its name in
    `deploy/kustomization.yaml`.
 2. Set your hostname in `deploy/ingress.yaml` and **enable authentication**
-   (see below).
+   (see [Security](#security)).
 3. `kubectl apply -k deploy`
 
 To browse an existing volume instead of creating a new one, remove `pvc.yaml`
@@ -188,7 +142,7 @@ The pod runs as UID/GID 65532 with a read-only root filesystem, no capabilities
 and the `restricted` Pod Security level; `fsGroup` makes the volume writable.
 With a ReadWriteOnce volume keep `replicas: 1` (strategy `Recreate`).
 
-### Configuration
+## Settings
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -205,15 +159,18 @@ With a ReadWriteOnce volume keep `replicas: 1` (strategy `Recreate`).
 | `NARWHAL_BIND` | `[::]:8080` | Listen address. The default accepts IPv4 and IPv6 (falls back to IPv4 if IPv6 is disabled); `0.0.0.0:8080` forces IPv4 only. |
 | `RUST_LOG` | `info,tower_http=info` | Log filter. |
 
+Invalid settings (e.g. a misspelled `NARWHAL_READ_ONLY=ture`) stop the server at startup
+instead of silently falling back to a default.
+
 The image also sets `NARWHAL_VERSION` (releases only, e.g. `1.2.3`) and
 `NARWHAL_COMMIT`, the git commit it was built from. The menu's **About Narwhal**
 shows both; a build without them is a development build.
 
-## Security notes
+## Security
 
 - **There is no built-in login.** Anyone who can reach the Service can read and
-  modify the volume. Put it behind your ingress's authentication — the ingress
-  manifest has commented annotations for oauth2-proxy — or set `NARWHAL_READ_ONLY=true`.
+  modify the volume. Put it behind your ingress's authentication (the ingress
+  manifest has commented annotations for oauth2-proxy) or set `NARWHAL_READ_ONLY=true`.
 - Write requests from other sites are refused (checked with the browser's
   `Sec-Fetch-Site` / `Origin` headers), so a malicious page cannot upload or
   delete with your login. Set `NARWHAL_ALLOWED_HOSTS` to your hostname to also
@@ -224,8 +181,6 @@ shows both; a build without them is a development build.
   while a request runs can't lead outside the root either.
 - The app's pages are sent with a strict `Content-Security-Policy` (only its own
   scripts), `nosniff` and `Referrer-Policy: no-referrer`.
-- Invalid settings (e.g. a misspelled `NARWHAL_READ_ONLY=ture`) stop the server at startup
-  instead of silently falling back to a default.
 - Files opened "in a new tab" are served with `Content-Security-Policy: sandbox`
   and `nosniff`, so an uploaded HTML or SVG file cannot run scripts against the app.
   PDFs are the exception (browser PDF viewers refuse sandboxed pages and isolate
@@ -256,7 +211,149 @@ All endpoints take and return JSON; paths are virtual (`/` = the root).
 | POST | `/api/trash/empty` | empty the Trash |
 | GET | `/healthz` | liveness/readiness |
 
-## Known limitations
+## How it works
 
-- Thumbnails are the original images (lazy-loaded, ≤25 MB each), not server-side resized.
-- Downloading a folder as an archive isn't implemented.
+The UI is Rust compiled to WebAssembly ([Leptos](https://leptos.dev)); the backend is a small
+[Axum](https://github.com/tokio-rs/axum) server that confines every operation to one root
+directory (your PVC).
+
+```
+browser ── frontend (Leptos → WASM): views, previews, uploads
+  │          office documents are read here (office/ compiled to WASM)
+  │
+  │  JSON under /api, downloads with Range, uploads as raw bodies + SHA-256
+  ▼
+server (axum, one static musl binary): the API and the frontend's files
+  │  every path resolved inside the root, a folder at a time
+  ▼
+NARWHAL_ROOT (your PVC), with the Trash in .narwhal-trash
+```
+
+```
+shared/     serde types used by both sides (Entry, Listing, requests…)
+server/     Axum API + static file serving         → binary `narwhal`
+frontend/   Leptos CSR app built with Trunk        → frontend/dist
+              (src/columns.rs is the column view)
+office/     reads office documents for the previews (used by the frontend)
+fuzz/       fuzz targets for the document readers
+deploy/     Kustomize manifests (namespace, PVC, Deployment, Service, Ingress)
+Dockerfile  multi-stage build → scratch runtime image
+```
+
+Design notes:
+
+- **Documents never reach the server to be read.** The readers in `office/`
+  are compiled into the frontend, and only a document's beginning is shown
+  (500 rows × 40 columns of a sheet). They're fuzzed with random and malformed
+  files (`fuzz/`).
+- **Uploads that arrive intact or not at all.** Each file goes up as one
+  request with its size and SHA-256; the server writes it to a hidden temp
+  file and renames it into place only when both match, so a half-sent file
+  never shows up in a folder.
+- **An image with nothing else in it.** The runtime image is built
+  `FROM scratch`: just the server (a static musl binary) and the frontend, with
+  no operating system files at all (no shell, C library, CA certificates or
+  time zone data). Its health check (`narwhal healthcheck`, which asks
+  `/healthz`) is the binary itself, and shows in `docker ps`.
+
+## Development
+
+Requirements: Rust (stable), the `wasm32-unknown-unknown` target and [Trunk](https://trunkrs.dev).
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install trunk --locked           # or download a release binary
+
+# 1. build the UI once
+cd frontend && trunk build --release && cd ..
+
+# 2. serve a folder of your choice
+NARWHAL_ROOT=$HOME/some-folder NARWHAL_STATIC_DIR=frontend/dist cargo run -p narwhal-server
+# → http://localhost:8080
+```
+
+For UI work with live reload, run the server as above and in another terminal
+`cd frontend && trunk serve` (port 8081; `/api` is proxied to 8080).
+
+```sh
+# tests: path traversal, symlink escape and races, copy/move/rename/delete,
+# Trash, search, naming, document formats, text encodings
+cargo test -p narwhal-server -p narwhal-shared -p narwhal-office -p narwhal-frontend
+
+# the document readers on your own files
+OFFICE_SAMPLES=some/folder cargo test -p narwhal-office samples -- --ignored --nocapture
+
+# formatting and lints, as CI checks them (cargo install leptosfmt: it formats
+# the markup in view! macros)
+cargo fmt --all && leptosfmt frontend/src
+cargo clippy -p narwhal-server -p narwhal-shared -p narwhal-office --all-targets
+cargo clippy -p narwhal-frontend --target wasm32-unknown-unknown
+
+# code coverage, as in a pull request's comment (cargo install cargo-llvm-cov,
+# rustup component add llvm-tools-preview)
+cargo llvm-cov -p narwhal-server -p narwhal-shared -p narwhal-office -p narwhal-frontend --open
+
+# fuzzing the document readers (nightly Rust, cargo install cargo-fuzz);
+# targets: parse, zip_parts, cfb_streams
+cp Cargo.lock fuzz/ && cargo +nightly fuzz run zip_parts
+```
+
+## CI
+
+Every push and pull request runs one pipeline, `ci`:
+
+- **push to `dev`**: the tests, then the image build (`:latest`, to try out)
+- **pull request**: the tests (and their code coverage), `lint`, `security`, a
+  short `fuzz` run (when the document readers changed) and GitHub's dependency
+  review side by side, then the image build and a smoke test that starts it and
+  checks `/healthz`, the app's page and the API. Once it passes, the image is
+  pushed for the release (not from forks). A comment on the PR sums up the
+  results: the code coverage by crate, how it changed from the base branch and
+  how much of the changed code the tests run, the dependency review, hadolint
+  and zizmor findings, and the smoke test's checks
+- **push to `main`**: the release, with no checks: the branch rules only merge a pull
+  request whose checks passed, up to date with `main`. The image the pull request
+  tested gets the new version set in it (the same layers, nothing rebuilt) and is
+  pushed with the version's tags (built fresh only when there's none), plus a git tag
+  and a GitHub Release whose notes list the merged commits by area
+- **tag `v1.2.3`**: every check, then the image with that version (a manual release)
+
+Changes to only the docs (Markdown files and `docs/`) skip the tests, build and
+release once the rest of the code has passed them. A pull request still runs the
+quick checks, the spell check among them.
+
+The Rust jobs restore the dependencies they compiled before from the Actions
+cache, and only `main` saves it: after a merge, a `cache` job compiles what the
+tests and clippy compile, so every pull request, Dependabot's too, starts from
+`main`'s compiled dependencies, also on its first run. (A pull request can't
+read another one's caches.) The image build's layers are cached in GHCR, and
+the tools CI installs itself are release binaries checked against their
+SHA-256, rather than compiled.
+
+| Workflow | What it does |
+| --- | --- |
+| `ci` | The pipeline. Its dependency review fails a pull request that adds a dependency (a crate or an action), or changes one to a version, with a known HIGH/CRITICAL vulnerability, unless a maintainer bypasses it in `.github/dependency-review.yaml` (with a reason). Its `checks` job is the one to require in branch rules |
+| `lint` | rustfmt + leptosfmt, clippy, typos, actionlint, hadolint, kubeconform |
+| `security` | zizmor (workflow security); also weekly |
+| `codeql` | CodeQL code scanning of the Rust code and the workflows, on pull requests to `main`, pushes to `main` and weekly. The branch rules require its results |
+| `fuzz` | Fuzzes the document readers: a minute per target in `ci` when they, their dependencies or the fuzzing changed, 10 minutes weekly |
+| `labeler` | Labels pull requests by the areas of the code they change (`.github/labeler.yaml`); release notes group commits by the same areas |
+
+hadolint and zizmor fail the checks on any finding; their findings are tables in
+the run summary and the PR comment. The coverage is the run's `coverage-report`
+artifact too, down to each line. Code scanning (Security → Code scanning) has
+CodeQL's results, and zizmor's too. Vulnerabilities found later in released
+dependencies show up as Dependabot alerts (GitHub emails you), and Dependabot
+opens a pull request with the fix when there is one. Actions
+are pinned to commits and the Dockerfile's base images to digests; Dependabot
+keeps both up to date.
+
+## Not done yet
+
+- **Server-side thumbnails**: thumbnails are the original images (lazy-loaded, ≤25 MB each),
+  not resized on the server.
+- **Downloading a folder** as an archive.
+
+## License
+
+[MIT](LICENSE)

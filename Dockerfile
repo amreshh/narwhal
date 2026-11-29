@@ -14,14 +14,27 @@
 # Base images are pinned by digest and written out in full (not through ARGs)
 # so Dependabot can update them.
 
+# Trunk and cargo-chef are release binaries, checked against the SHA-256 of
+# each architecture's tarball: downloading cargo-chef takes a second, and
+# compiling it took half a minute whenever the base image changed. Their musl
+# builds, which are static: Trunk's gnu build wants a newer glibc than
+# bookworm's.
 ARG TRUNK_VERSION=0.22.1
+ARG TRUNK_SHA256_AMD64=a1fe5cd6b053f5a76f66b598d296022a7f06f56def6013cc16cd6897d53f5363
+ARG TRUNK_SHA256_ARM64=8c84a939aaf48bbdac2d78195c932adb319e610fb2cbf791bae07b2660cf3e46
 ARG CHEF_VERSION=0.1.78
+ARG CHEF_SHA256_AMD64=aca691abfbfbbe00d482e0ed2249eec3091b65e96a0ce92947fb5b254d48b16d
+ARG CHEF_SHA256_ARM64=cd59b90fce5fa84c4189648fec33404ec5491791eebdb812df5e7fca8336408d
 
 FROM rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS chef
 ARG TRUNK_VERSION
+ARG TRUNK_SHA256_AMD64
+ARG TRUNK_SHA256_ARM64
 ARG CHEF_VERSION
+ARG CHEF_SHA256_AMD64
+ARG CHEF_SHA256_ARM64
 ARG TARGETARCH
-# A piped command (curl | tar) fails when any part of it fails.
+# A piped command fails when any part of it fails.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 WORKDIR /src
 
@@ -38,17 +51,22 @@ ENV CC_x86_64_unknown_linux_musl=musl-gcc \
 # The server's target (x86_64-unknown-linux-musl, …) goes in /rust-target for
 # the build stage.
 RUN case "${TARGETARCH:-amd64}" in \
-      amd64) arch=x86_64 ;; \
-      arm64) arch=aarch64 ;; \
+      amd64) arch=x86_64 trunk_sha256="${TRUNK_SHA256_AMD64}" chef_sha256="${CHEF_SHA256_AMD64}" ;; \
+      arm64) arch=aarch64 trunk_sha256="${TRUNK_SHA256_ARM64}" chef_sha256="${CHEF_SHA256_ARM64}" ;; \
       *) echo "unsupported arch ${TARGETARCH}" >&2; exit 1 ;; \
     esac \
  && echo "${arch}-unknown-linux-musl" > /rust-target \
  && rustup target add wasm32-unknown-unknown "${arch}-unknown-linux-musl" \
- && curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-${arch}-unknown-linux-gnu.tar.gz" \
-    | tar -xz -C /usr/local/bin trunk \
- && trunk --version \
- && cargo install cargo-chef --locked --version "${CHEF_VERSION}" \
- && rm -rf /usr/local/cargo/registry
+ && trunk="trunk-${arch}-unknown-linux-musl.tar.gz" \
+ && curl -fsSL -o "/tmp/${trunk}" "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/${trunk}" \
+ && echo "${trunk_sha256}  /tmp/${trunk}" | sha256sum -c - \
+ && tar -xzf "/tmp/${trunk}" -C /usr/local/bin trunk \
+ && chef="cargo-chef-${arch}-unknown-linux-musl" \
+ && curl -fsSL -o "/tmp/${chef}.tar.xz" "https://github.com/LukeMathWalker/cargo-chef/releases/download/v${CHEF_VERSION}/${chef}.tar.xz" \
+ && echo "${chef_sha256}  /tmp/${chef}.tar.xz" | sha256sum -c - \
+ && tar -xJf "/tmp/${chef}.tar.xz" -C /usr/local/cargo/bin --strip-components=1 "${chef}/cargo-chef" \
+ && rm "/tmp/${trunk}" "/tmp/${chef}.tar.xz" \
+ && trunk --version
 
 FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
