@@ -88,9 +88,12 @@ jobs:
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
 
+      # --target: cargo-fuzz fuzzes for the platform it was built for unless
+      # told otherwise, and its release binary is built for musl, which the
+      # address sanitizer doesn't support.
       - name: Fuzz
         run: >-
-          cargo "+$NIGHTLY" fuzz run "$TARGET" --
+          cargo "+$NIGHTLY" fuzz run --target x86_64-unknown-linux-gnu "$TARGET" --
           -max_total_time="$SECONDS_PER_TARGET" -max_len=65536 -timeout=10 -rss_limit_mb=2048
 
       - name: Upload crashing input

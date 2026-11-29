@@ -765,7 +765,6 @@ jobs:
   # request without a cache would. Not a check: if it fails, the release still
   # goes out and pull requests compile what's missing.
   cache:
-    name: cache (${{ matrix.cache }})
     needs: plan
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.version != ''
     runs-on: ubuntu-24.04
