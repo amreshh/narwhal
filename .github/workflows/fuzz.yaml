@@ -44,8 +44,8 @@ jobs:
       SECONDS_PER_TARGET: ${{ inputs.seconds || (github.event_name == 'schedule' && '600') || '60' }}
       # A fixed nightly, not the latest: rust-cache's key includes the
       # compiler version, so with each day's new nightly the first run missed
-      # the cache and compiled cargo-fuzz and the targets again. Move it
-      # forward every few months, or when the fuzzing needs a newer one.
+      # the cache and compiled the targets again. Move it forward every few
+      # months, or when the fuzzing needs a newer one.
       NIGHTLY: nightly-2026-11-11
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,12 +60,25 @@ jobs:
       - name: Lockfile
         run: cp Cargo.lock fuzz/Cargo.lock
 
+      # Saved by the weekly run, on main, and restored by the pull requests'
+      # (which save nothing: another pull request couldn't use it).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # A release binary rather than compiling it.
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked --version 0.13.2
+        env:
+          VERSION: 0.13.2
+          SHA256: b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c
+        run: |
+          file="cargo-fuzz-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$file" "https://github.com/rust-fuzz/cargo-fuzz/releases/download/${VERSION}/${file}"
+          echo "${SHA256}  $RUNNER_TEMP/${file}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/bin" cargo-fuzz
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       # Inputs that reached new code are kept between runs, so each run
       # continues where the last one stopped.
@@ -75,9 +88,12 @@ jobs:
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
 
+      # --target: cargo-fuzz fuzzes for the platform it was built for unless
+      # told otherwise, and its release binary is built for musl, which the
+      # address sanitizer doesn't support.
       - name: Fuzz
         run: >-
-          cargo "+$NIGHTLY" fuzz run "$TARGET" --
+          cargo "+$NIGHTLY" fuzz run --target x86_64-unknown-linux-gnu "$TARGET" --
           -max_total_time="$SECONDS_PER_TARGET" -max_len=65536 -timeout=10 -rss_limit_mb=2048
 
       - name: Upload crashing input
