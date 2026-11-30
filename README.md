@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="frontend/favicon.svg" width="150" height="150" alt="Narwhal logo">
+  <img src="docs/logo.svg" width="150" alt="Narwhal logo">
 </p>
 
 <h1 align="center">Narwhal</h1>
