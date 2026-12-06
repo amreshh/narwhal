@@ -315,7 +315,8 @@ Every push and pull request runs one pipeline, `ci`:
   request whose checks passed, up to date with `main`. The image the pull request
   tested gets the new version set in it (the same layers, nothing rebuilt) and is
   pushed with the version's tags (built fresh only when there's none), plus a git tag
-  and a GitHub Release whose notes list the merged commits by area
+  and a GitHub Release whose notes list what changed by area: each pull request
+  once, by its title, with those of its commits that say more
 - **tag `v1.2.3`**: every check, then the image with that version (a manual release)
 
 Changes to only the docs (Markdown files and `docs/`) skip the tests, build and
@@ -337,7 +338,7 @@ SHA-256, rather than compiled.
 | `security` | zizmor (workflow security); also weekly |
 | `codeql` | CodeQL code scanning of the Rust code and the workflows, on pull requests to `main`, pushes to `main` and weekly. The branch rules require its results |
 | `fuzz` | Fuzzes the document readers: a minute per target in `ci` when they, their dependencies or the fuzzing changed, 10 minutes weekly |
-| `labeler` | Labels pull requests by the areas of the code they change (`.github/labeler.yaml`); release notes group commits by the same areas |
+| `labeler` | Labels pull requests by the areas of the code they change (`.github/labeler.yaml`); release notes list the pull requests (and the commits that say more than their titles) by the same areas |
 
 hadolint and zizmor fail the checks on any finding; their findings are tables in
 the run summary and the PR comment. The coverage is the run's `coverage-report`
