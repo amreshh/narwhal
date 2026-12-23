@@ -9,7 +9,7 @@
 //! while an upload runs. Files added during an upload join its queue, and
 //! any file can be cancelled until it has arrived.
 
-use crate::{api, state::*};
+use crate::{api, state::*, util};
 use futures::future::join_all;
 use leptos::prelude::*;
 use narwhal_shared::OpReport;
@@ -306,6 +306,11 @@ async fn send_one(st: AppState, n: usize, job: &Job) -> Result<String, Stop> {
 
 async fn send_with_retries(st: AppState, n: usize, job: &Job) -> Result<String, Stop> {
     let Job { dest, rel, file, cancel } = job;
+    // The server refuses it anyway, but only after all of it was hashed.
+    let limit = st.info.with_untracked(|i| i.as_ref().map(|i| i.max_upload).unwrap_or(0));
+    if limit > 0 && file.size() > limit as f64 {
+        return Err(Stop::Failed(format!("The file is larger than the upload limit ({})", util::format_size(limit))));
+    }
     set_state(st, n, FileState::Checking);
     let mut sha = sha256(file, cancel).await?;
     for attempt in 1..=ATTEMPTS {

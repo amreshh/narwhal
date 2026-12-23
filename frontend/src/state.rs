@@ -1,7 +1,11 @@
 //! Application state (all reactive signals) and the actions that mutate it.
 
 pub use crate::upload::FileState;
-use crate::{api, util};
+use crate::{
+    api,
+    jobs::{self, Running},
+    util,
+};
 use futures::future::{abortable, AbortHandle};
 use leptos::{html, prelude::*, task::spawn_local};
 use narwhal_shared::{shown, vname, vparent, Entry, Info, OpReport, TransferOp, TrashItem};
@@ -238,6 +242,8 @@ pub struct Pane {
     pub search: RwSignal<Option<String>>,
     /// Search results replace the folder listing while present.
     pub results: RwSignal<Option<Vec<Entry>>>,
+    /// The search stopped before it had looked at everything.
+    pub results_partial: RwSignal<bool>,
     pub editing_location: RwSignal<bool>,
     /// The folder whose listing is currently in `entries`.
     pub loaded: RwSignal<String>,
@@ -261,6 +267,7 @@ impl Pane {
             filter: RwSignal::new(None),
             search: RwSignal::new(None),
             results: RwSignal::new(None),
+            results_partial: RwSignal::new(false),
             editing_location: RwSignal::new(false),
             loaded: RwSignal::new(String::new()),
             load_seq: RwSignal::new(0),
@@ -325,6 +332,8 @@ pub struct AppState {
     pub dialog: RwSignal<Option<Dialog>>,
     pub renaming: RwSignal<Option<(usize, String)>>,
     pub message: RwSignal<Option<(MsgKind, String)>>,
+    /// Copies, moves and deletions that are taking a while.
+    pub jobs: RwSignal<Vec<Running>>,
     pub upload: RwSignal<Option<Upload>>,
     /// The upload details panel is open.
     pub upload_panel: RwSignal<bool>,
@@ -376,6 +385,7 @@ impl AppState {
             dialog: RwSignal::new(None),
             renaming: RwSignal::new(None),
             message: RwSignal::new(None),
+            jobs: RwSignal::new(Vec::new()),
             upload: RwSignal::new(None),
             upload_panel: RwSignal::new(false),
             quicklook: RwSignal::new(false),
@@ -492,7 +502,7 @@ impl AppState {
         self.notify(MsgKind::Error, text)
     }
 
-    fn report(&self, rep: &OpReport, success: Option<String>) {
+    pub fn report(&self, rep: &OpReport, success: Option<String>) {
         if rep.errors.is_empty() {
             if let Some(s) = success {
                 self.notify(MsgKind::Info, s);
@@ -1009,19 +1019,13 @@ impl AppState {
             }
             return;
         }
-        let st = *self;
-        let n = paths.len();
-        spawn_local(async move {
-            match api::transfer(paths, &dest, op).await {
-                Ok(rep) => {
-                    let verb = if op == TransferOp::Copy { "Copied" } else { "Moved" };
-                    let place = place_name(&dest);
-                    st.report(&rep, Some(format!("{verb} {} to {place}", util::plural(n, "item", "items"))));
-                }
-                Err(e) => st.error(e),
-            }
-            st.refresh_all();
-        });
+        let (doing, done) = match op {
+            TransferOp::Copy => ("Copying", "Copied"),
+            TransferOp::Move => ("Moving", "Moved"),
+        };
+        let what = format!("{} to {}", util::plural(paths.len(), "item", "items"), place_name(&dest));
+        let start = async move { api::transfer(paths, &dest, op).await };
+        jobs::run(*self, format!("{doing} {what}"), format!("{done} {what}"), start);
     }
 
     /// Delete key: move to the Trash, or ask first when there is no Trash
@@ -1088,39 +1092,17 @@ impl AppState {
     }
 
     pub fn purge(&self, ids: Vec<String>) {
-        let st = *self;
-        spawn_local(async move {
-            match api::trash_purge(ids).await {
-                Ok(rep) => {
-                    st.report(&rep, Some(format!("Deleted {}", util::plural(rep.done as usize, "item", "items"))))
-                }
-                Err(e) => st.error(e),
-            }
-            st.refresh_all();
-        });
+        let what = util::plural(ids.len(), "item", "items");
+        jobs::run(*self, format!("Deleting {what}"), format!("Deleted {what}"), api::trash_purge(ids));
     }
 
     pub fn empty_trash(&self) {
-        let st = *self;
-        spawn_local(async move {
-            match api::trash_empty().await {
-                Ok(rep) => st.report(&rep, Some("Emptied the Trash".into())),
-                Err(e) => st.error(e),
-            }
-            st.refresh_all();
-        });
+        jobs::run(*self, "Emptying the Trash".into(), "Emptied the Trash".into(), api::trash_empty());
     }
 
     pub fn delete(&self, paths: Vec<String>) {
-        let st = *self;
-        let n = paths.len();
-        spawn_local(async move {
-            match api::delete(paths).await {
-                Ok(rep) => st.report(&rep, Some(format!("Deleted {}", util::plural(n, "item", "items")))),
-                Err(e) => st.error(e),
-            }
-            st.refresh_all();
-        });
+        let what = util::plural(paths.len(), "item", "items");
+        jobs::run(*self, format!("Deleting {what}"), format!("Deleted {what}"), api::delete(paths));
     }
 
     pub fn mkdir(&self, i: usize, name: String) {
@@ -1297,7 +1279,8 @@ impl AppState {
             match res {
                 Ok(r) => {
                     p.selected.set(HashSet::new());
-                    p.results.set(Some(r));
+                    p.results_partial.set(r.partial);
+                    p.results.set(Some(r.entries));
                 }
                 Err(e) => st.error(e),
             }

@@ -11,7 +11,7 @@ path = "src/main.rs"
 [dependencies]
 narwhal-shared = { path = "../shared" }
 axum = "0.8"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-util", "signal", "net", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-util", "signal", "net", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["fs", "trace", "compression-gzip"] }
 serde = { version = "1", features = ["derive"] }

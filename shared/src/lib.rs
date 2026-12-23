@@ -77,6 +77,9 @@ pub struct Info {
     /// Default number of files uploaded at the same time.
     #[serde(default)]
     pub upload_parallel: u32,
+    /// Largest file that can be uploaded, in bytes; 0 = no limit.
+    #[serde(default)]
+    pub max_upload: u64,
     /// The release this server is (e.g. `1.2.3`); none for other builds.
     #[serde(default)]
     pub version: Option<String>,
@@ -127,6 +130,33 @@ pub struct OpReport {
     /// the Trash, restored paths for a restore.
     #[serde(default)]
     pub ids: Vec<String>,
+    /// It was cancelled before everything was done.
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+/// An operation that runs in the background (copy, move, delete).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Job {
+    pub id: String,
+    /// The items the request named, and how many of them are done.
+    pub items: u32,
+    pub items_done: u32,
+    /// Files copied, or files and folders deleted, so far (at any depth).
+    pub entries: u64,
+    /// Bytes copied so far.
+    pub bytes: u64,
+    /// The outcome, once it has ended.
+    pub report: Option<OpReport>,
+}
+
+/// What a search found.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct SearchReport {
+    pub entries: Vec<Entry>,
+    /// There may be more: the search stopped at its limit of results, or of
+    /// entries to look at.
+    pub partial: bool,
 }
 
 /// One item in the Trash.

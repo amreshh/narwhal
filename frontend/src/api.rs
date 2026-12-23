@@ -4,8 +4,8 @@
 use crate::upload::Cancel;
 use gloo_net::http::{Request, Response};
 use narwhal_shared::{
-    CreateReq, DeleteReq, Entry, ErrorBody, Info, Listing, OpReport, RenameReq, SizeReport, TransferOp, TransferReq,
-    TrashItem, TrashReq,
+    CreateReq, DeleteReq, Entry, ErrorBody, Info, Job, Listing, OpReport, RenameReq, SearchReport, SizeReport,
+    TransferOp, TransferReq, TrashItem, TrashReq,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::{cell::Cell, rc::Rc};
@@ -66,7 +66,7 @@ pub async fn list(path: &str) -> ApiResult<Listing> {
     get(&format!("api/list?path={}", enc(path))).await
 }
 
-pub async fn search(path: &str, q: &str) -> ApiResult<Vec<Entry>> {
+pub async fn search(path: &str, q: &str) -> ApiResult<SearchReport> {
     get_abortable(&format!("api/search?path={}&q={}", enc(path), enc(q))).await
 }
 
@@ -86,11 +86,24 @@ pub async fn rename(path: &str, new_name: &str) -> ApiResult<String> {
     post("api/rename", &RenameReq { path: path.into(), new_name: new_name.into() }).await
 }
 
-pub async fn delete(paths: Vec<String>) -> ApiResult<OpReport> {
+/// The state of a job; None if the server doesn't know it (any more).
+pub async fn job(id: &str) -> ApiResult<Option<Job>> {
+    let resp = Request::get(&format!("api/jobs/{}", enc(id))).send().await.map_err(|e| e.to_string())?;
+    if resp.status() == 404 {
+        return Ok(None);
+    }
+    parse(resp).await.map(Some)
+}
+
+pub async fn cancel_job(id: &str) -> ApiResult<Job> {
+    post(&format!("api/jobs/{}/cancel", enc(id)), &()).await
+}
+
+pub async fn delete(paths: Vec<String>) -> ApiResult<Job> {
     post("api/delete", &DeleteReq { paths }).await
 }
 
-pub async fn transfer(paths: Vec<String>, dest: &str, op: TransferOp) -> ApiResult<OpReport> {
+pub async fn transfer(paths: Vec<String>, dest: &str, op: TransferOp) -> ApiResult<Job> {
     post("api/transfer", &TransferReq { paths, dest: dest.into(), op }).await
 }
 
@@ -108,16 +121,23 @@ pub async fn trash_restore(ids: Vec<String>) -> ApiResult<OpReport> {
     post("api/trash/restore", &TrashReq { ids }).await
 }
 
-pub async fn trash_purge(ids: Vec<String>) -> ApiResult<OpReport> {
+pub async fn trash_purge(ids: Vec<String>) -> ApiResult<Job> {
     post("api/trash/purge", &TrashReq { ids }).await
 }
 
-pub async fn trash_empty() -> ApiResult<OpReport> {
+pub async fn trash_empty() -> ApiResult<Job> {
     post("api/trash/empty", &()).await
 }
 
 pub fn download_url(path: &str, inline: bool) -> String {
     format!("api/download?path={}{}", enc(path), if inline { "&inline=true" } else { "" })
+}
+
+/// `download_url` for showing a file in the page. It changes with the file:
+/// an open page would show the old content of a URL it has shown before,
+/// without asking the server.
+pub fn preview_url(e: &Entry) -> String {
+    format!("{}&v={}-{}", download_url(&e.path, true), e.modified.unwrap_or(0), e.size)
 }
 
 /// The first `n` bytes of a file (fewer if it is shorter).
@@ -149,7 +169,7 @@ pub enum SendError {
     /// Worth another try: the connection broke, the server was briefly
     /// unavailable, or the data arrived damaged (`damaged`).
     Retry { msg: String, damaged: bool },
-    /// Trying again won't help (e.g. read-only storage, invalid name).
+    /// Trying again won't help (e.g. read-only storage, invalid name, full disk).
     Fatal(String),
     /// The user cancelled it.
     Cancelled,
@@ -264,6 +284,7 @@ pub async fn upload_file(
         .unwrap_or_else(|_| format!("Upload failed (HTTP {status})"));
     Err(match status {
         422 => SendError::Retry { msg, damaged: true },
+        507 => SendError::Fatal(msg), // The disk is full.
         0 | 408 | 429 | 500..=599 => SendError::Retry { msg, damaged: false },
         _ => SendError::Fatal(msg),
     })
