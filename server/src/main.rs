@@ -4,12 +4,13 @@
 mod confined;
 mod error;
 mod fsops;
+mod jobs;
 mod trash;
 
 use axum::{
     body::Body,
-    extract::{Query, Request, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    extract::{FromRequestParts, Path as UrlPath, Query, Request, State},
+    http::{header, request::Parts, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get, post, put},
@@ -17,9 +18,10 @@ use axum::{
 };
 use confined::{Dir, Root};
 use error::{ApiError, ApiResult};
+use jobs::{Jobs, Task};
 use narwhal_shared::{
-    shown, vjoin, vname, CreateReq, DeleteReq, Entry, Info, Listing, OpReport, Place, RenameReq, SizeReport,
-    TransferReq, TrashItem, TrashReq,
+    shown, vjoin, vname, CreateReq, DeleteReq, Info, Job, Listing, OpReport, Place, RenameReq, SearchReport,
+    SizeReport, TransferOp, TransferReq, TrashItem, TrashReq,
 };
 use serde::Deserialize;
 use std::{
@@ -54,6 +56,10 @@ struct Config {
     max_upload: u64,
     /// Host names the server answers to; empty = any.
     allowed_hosts: Vec<String>,
+    /// The header in which the login proxy names the user, for the log.
+    user_header: Option<HeaderName>,
+    /// Copies, moves and deletions that run, or ended lately.
+    jobs: Jobs,
     /// Content-Security-Policy for the app's pages.
     app_csp: HeaderValue,
     /// The release version and git commit, from the image (see the Dockerfile).
@@ -181,6 +187,10 @@ async fn serve() {
                     .collect()
             })
             .unwrap_or_default(),
+        user_header: env("NARWHAL_USER_HEADER").map(|h| {
+            h.parse().unwrap_or_else(|_| fail(format!("NARWHAL_USER_HEADER={h:?} is not a valid header name")))
+        }),
+        jobs: Jobs::new(),
         app_csp: app_csp(&static_dir),
         version: env("NARWHAL_VERSION"),
         commit: env("NARWHAL_COMMIT"),
@@ -200,6 +210,12 @@ async fn serve() {
         trash_days = cfg.trash_days,
         "starting narwhal on {local} ({stack})"
     );
+    if cfg.allowed_hosts.is_empty() {
+        tracing::warn!(
+            "NARWHAL_ALLOWED_HOSTS is not set: a malicious website can point its own domain at this server and use it \
+             through a visitor's browser (DNS rebinding). Set it to the host names you use, e.g. localhost,127.0.0.1"
+        );
+    }
     if static_dir.canonicalize().is_ok_and(|s| s.starts_with(cfg.root.path())) && !cfg.read_only {
         tracing::warn!("NARWHAL_STATIC_DIR is inside NARWHAL_ROOT: anyone using the app can change the app itself");
     }
@@ -220,7 +236,13 @@ async fn serve() {
         });
     }
 
-    axum::serve(listener, app(cfg, &static_dir)).with_graceful_shutdown(shutdown_signal()).await.expect("server error");
+    let server = axum::serve(listener, app(cfg.clone(), &static_dir));
+    let shutdown = async move {
+        shutdown_signal().await;
+        // The process ends once they have, cleaned up behind them.
+        cfg.jobs.close();
+    };
+    server.with_graceful_shutdown(shutdown).await.expect("server error");
 }
 
 /// The whole server: the API, and the app in `static_dir`.
@@ -241,6 +263,9 @@ fn app(cfg: AppState, static_dir: &Path) -> Router {
         .route("/api/trash/purge", post(trash_purge))
         .route("/api/trash/empty", post(trash_empty))
         .route("/api/upload", put(upload))
+        .route("/api/upload/check", get(upload_check))
+        .route("/api/jobs/{id}", get(job))
+        .route("/api/jobs/{id}/cancel", post(job_cancel))
         .route("/api/{*rest}", any(|| async { ApiError::not_found("Unknown API endpoint") }))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(cfg.clone());
@@ -462,6 +487,11 @@ async fn guard(State(cfg): State<AppState>, req: Request, next: Next) -> Respons
     headers.entry(header::X_CONTENT_TYPE_OPTIONS).or_insert(HeaderValue::from_static("nosniff"));
     // Folder and file names are in the API's URLs: never send them elsewhere.
     headers.entry(header::REFERRER_POLICY).or_insert(HeaderValue::from_static("no-referrer"));
+    // Browsers may keep things, but have to ask whether they're still
+    // current. Without this they guess: a replaced file's old content, or an
+    // old index.html after an upgrade, could show for weeks.
+    let cache = if is_api { "private, no-cache" } else { "no-cache" };
+    headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static(cache));
     if !is_api {
         headers.entry(header::CONTENT_SECURITY_POLICY).or_insert(cfg.app_csp.clone());
     }
@@ -506,6 +536,17 @@ struct UploadQuery {
 }
 
 #[derive(Deserialize)]
+struct UploadCheckQuery {
+    /// As for the upload itself.
+    #[serde(default = "root_path")]
+    path: String,
+    rel: String,
+    size: u64,
+    /// Given when an earlier attempt may have arrived.
+    sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct SearchQuery {
     #[serde(default = "root_path")]
     path: String,
@@ -540,6 +581,69 @@ where
     blocking(move || f(&stop)).await
 }
 
+/// Who sent a request, as the login proxy in front of the server says.
+struct User(Option<String>);
+
+impl FromRequestParts<AppState> for User {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, cfg: &AppState) -> Result<Self, Self::Rejection> {
+        let value = cfg.user_header.as_ref().and_then(|h| parts.headers.get(h));
+        Ok(User(value.map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())))
+    }
+}
+
+/// A line in the log about a change someone made. Write it where the change is
+/// made, on the blocking pool: a handler just ends when its client goes away,
+/// which the change doesn't. Text is written quoted and
+/// escaped, so a file name can't fake a line.
+macro_rules! activity {
+    ($user:expr, $action:expr, $($fields:tt)*) => {
+        tracing::info!(target: "activity", user = $user.0.as_deref(), action = $action, $($fields)*)
+    };
+}
+
+/// How long the request that starts a job waits for its end: most take no
+/// longer, and then their outcome is in the first answer.
+const JOB_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Do `work` on `items` (to `dest`) as a job, with a line in the log when it
+/// starts and one when it ends.
+async fn run_job(
+    cfg: &AppState,
+    user: User,
+    action: &'static str,
+    items: Vec<String>,
+    dest: Option<String>,
+    work: impl FnOnce(&Root, &[String], &Task) -> OpReport + Send + 'static,
+) -> Json<Job> {
+    let c = cfg.clone();
+    let job = cfg.jobs.start(items.len(), move |id, task| {
+        activity!(user, action, job = id, ?items, dest, "started");
+        let r = work(&c.root, &items, task);
+        activity!(user, action, job = id, done = r.done, cancelled = r.cancelled, ids = ?r.ids, errors = ?r.errors, "ended");
+        r
+    });
+    job.wait(JOB_WAIT).await;
+    Json(job.status())
+}
+
+fn find_job(cfg: &Config, id: &str) -> ApiResult<Arc<jobs::Job>> {
+    cfg.jobs.get(id).ok_or_else(|| ApiError::not_found("No such operation. The server may have restarted meanwhile"))
+}
+
+async fn job(State(cfg): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Json<Job>> {
+    Ok(Json(find_job(&cfg, &id)?.status()))
+}
+
+async fn job_cancel(State(cfg): State<AppState>, user: User, UrlPath(id): UrlPath<String>) -> ApiResult<Json<Job>> {
+    let job = find_job(&cfg, &id)?;
+    activity!(user, "cancel", job = id, "requested");
+    job.cancel();
+    job.wait(JOB_WAIT).await;
+    Ok(Json(job.status()))
+}
+
 fn ensure_writable(cfg: &Config) -> ApiResult<()> {
     if cfg.read_only {
         Err(ApiError::forbidden("This storage is read-only"))
@@ -553,11 +657,12 @@ async fn info(State(cfg): State<AppState>) -> ApiResult<Json<Info>> {
         Ok(Info {
             name: cfg.root_name.clone(),
             read_only: cfg.read_only,
-            disk: fsops::disk_info(&cfg.root),
+            disk: fsops::disk_info(cfg.root.dir()),
             places: fsops::places(&cfg.root, &cfg.root_name, &cfg.places),
             trash: trash_enabled(&cfg),
             trash_items: if trash_enabled(&cfg) { trash::count(&cfg.root) } else { 0 },
             upload_parallel: cfg.upload_parallel,
+            max_upload: cfg.max_upload,
             version: cfg.version.clone(),
             commit: cfg.commit.clone(),
         })
@@ -570,7 +675,7 @@ async fn list(State(cfg): State<AppState>, Query(q): Query<PathQuery>) -> ApiRes
     blocking(move || fsops::list_dir(&cfg.root, &q.path, !cfg.read_only)).await.map(Json)
 }
 
-async fn search(State(cfg): State<AppState>, Query(q): Query<SearchQuery>) -> ApiResult<Json<Vec<Entry>>> {
+async fn search(State(cfg): State<AppState>, Query(q): Query<SearchQuery>) -> ApiResult<Json<SearchReport>> {
     let limit = q.limit.unwrap_or(500).clamp(1, 5000);
     walk(move |stop| fsops::search(&cfg.root, &q.path, &q.q, limit, stop)).await.map(Json)
 }
@@ -579,24 +684,39 @@ async fn size(State(cfg): State<AppState>, Query(q): Query<PathQuery>) -> ApiRes
     walk(move |stop| fsops::size_of(&cfg.root, &q.path, stop)).await.map(Json)
 }
 
-async fn mkdir(State(cfg): State<AppState>, Json(req): Json<CreateReq>) -> ApiResult<Json<String>> {
+async fn mkdir(State(cfg): State<AppState>, user: User, Json(req): Json<CreateReq>) -> ApiResult<Json<String>> {
     ensure_writable(&cfg)?;
-    blocking(move || fsops::create_dir(&cfg.root, &req)).await.map(Json)
+    blocking(move || {
+        let path = fsops::create_dir(&cfg.root, &req)?;
+        activity!(user, "create folder", path, "done");
+        Ok(Json(path))
+    })
+    .await
 }
 
-async fn touch(State(cfg): State<AppState>, Json(req): Json<CreateReq>) -> ApiResult<Json<String>> {
+async fn touch(State(cfg): State<AppState>, user: User, Json(req): Json<CreateReq>) -> ApiResult<Json<String>> {
     ensure_writable(&cfg)?;
-    blocking(move || fsops::create_file(&cfg.root, &req)).await.map(Json)
+    blocking(move || {
+        let path = fsops::create_file(&cfg.root, &req)?;
+        activity!(user, "create file", path, "done");
+        Ok(Json(path))
+    })
+    .await
 }
 
-async fn rename(State(cfg): State<AppState>, Json(req): Json<RenameReq>) -> ApiResult<Json<String>> {
+async fn rename(State(cfg): State<AppState>, user: User, Json(req): Json<RenameReq>) -> ApiResult<Json<String>> {
     ensure_writable(&cfg)?;
-    blocking(move || fsops::rename(&cfg.root, &req)).await.map(Json)
+    blocking(move || {
+        let to = fsops::rename(&cfg.root, &req)?;
+        activity!(user, "rename", path = req.path, to, "done");
+        Ok(Json(to))
+    })
+    .await
 }
 
-async fn delete(State(cfg): State<AppState>, Json(req): Json<DeleteReq>) -> ApiResult<Json<OpReport>> {
+async fn delete(State(cfg): State<AppState>, user: User, Json(req): Json<DeleteReq>) -> ApiResult<Json<Job>> {
     ensure_writable(&cfg)?;
-    blocking(move || Ok(fsops::delete(&cfg.root, &req.paths))).await.map(Json)
+    Ok(run_job(&cfg, user, "delete", req.paths, None, fsops::delete).await)
 }
 
 fn trash_enabled(cfg: &Config) -> bool {
@@ -617,29 +737,37 @@ async fn trash_list(State(cfg): State<AppState>) -> ApiResult<Json<Vec<TrashItem
     blocking(move || trash::list(&cfg.root)).await.map(Json)
 }
 
-async fn trash_move(State(cfg): State<AppState>, Json(req): Json<DeleteReq>) -> ApiResult<Json<OpReport>> {
+async fn trash_move(State(cfg): State<AppState>, user: User, Json(req): Json<DeleteReq>) -> ApiResult<Json<Job>> {
     ensure_trash(&cfg)?;
-    blocking(move || Ok(trash::trash(&cfg.root, &req.paths))).await.map(Json)
+    Ok(run_job(&cfg, user, "trash", req.paths, None, trash::trash).await)
 }
 
-async fn trash_restore(State(cfg): State<AppState>, Json(req): Json<TrashReq>) -> ApiResult<Json<OpReport>> {
+async fn trash_restore(State(cfg): State<AppState>, user: User, Json(req): Json<TrashReq>) -> ApiResult<Json<Job>> {
     ensure_trash(&cfg)?;
-    blocking(move || Ok(trash::restore(&cfg.root, &req.ids))).await.map(Json)
+    Ok(run_job(&cfg, user, "restore", req.ids, None, trash::restore).await)
 }
 
-async fn trash_purge(State(cfg): State<AppState>, Json(req): Json<TrashReq>) -> ApiResult<Json<OpReport>> {
+async fn trash_purge(State(cfg): State<AppState>, user: User, Json(req): Json<TrashReq>) -> ApiResult<Json<Job>> {
     ensure_trash(&cfg)?;
-    blocking(move || Ok(trash::purge(&cfg.root, &req.ids))).await.map(Json)
+    Ok(run_job(&cfg, user, "delete from trash", req.ids, None, trash::purge).await)
 }
 
-async fn trash_empty(State(cfg): State<AppState>) -> ApiResult<Json<OpReport>> {
+async fn trash_empty(State(cfg): State<AppState>, user: User) -> ApiResult<Json<Job>> {
     ensure_trash(&cfg)?;
-    blocking(move || Ok(trash::empty(&cfg.root))).await.map(Json)
+    Ok(run_job(&cfg, user, "empty trash", Vec::new(), None, |root, _, task| trash::empty(root, task)).await)
 }
 
-async fn transfer(State(cfg): State<AppState>, Json(req): Json<TransferReq>) -> ApiResult<Json<OpReport>> {
+async fn transfer(State(cfg): State<AppState>, user: User, Json(req): Json<TransferReq>) -> ApiResult<Json<Job>> {
     ensure_writable(&cfg)?;
-    blocking(move || fsops::transfer(&cfg.root, &req)).await.map(Json)
+    let TransferReq { paths, dest, op } = req;
+    let (c, to) = (cfg.clone(), dest.clone());
+    let dir = blocking(move || fsops::open_dest(&c.root, &to)).await?;
+    let action = match op {
+        TransferOp::Copy => "copy",
+        TransferOp::Move => "move",
+    };
+    let work = move |root: &Root, paths: &[String], task: &Task| fsops::transfer(root, paths, &dir, op, task);
+    Ok(run_job(&cfg, user, action, paths, Some(dest), work).await)
 }
 
 /// Streams a file with Range/ETag support. `inline=true` is used for
@@ -703,32 +831,101 @@ impl Drop for TempGuard {
 /// How long an upload may go without receiving any data.
 const UPLOAD_STALL: std::time::Duration = std::time::Duration::from_secs(60);
 
+fn valid_sha256(raw: &str) -> ApiResult<String> {
+    let hex = raw.to_ascii_lowercase();
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(hex)
+    } else {
+        Err(ApiError::bad_request("Invalid checksum"))
+    }
+}
+
+fn ensure_within_limit(cfg: &Config, size: u64) -> ApiResult<()> {
+    if cfg.max_upload > 0 && size > cfg.max_upload {
+        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "The file is larger than the upload limit"));
+    }
+    Ok(())
+}
+
+/// Whether `size` more bytes fit where `dir` is. (Some volumes don't know.)
+fn ensure_space(dir: &Dir, size: u64) -> ApiResult<()> {
+    if fsops::disk_info(dir).is_some_and(|s| s.total > 0 && s.available < size) {
+        return Err(ApiError::new(StatusCode::INSUFFICIENT_STORAGE, "Not enough free space"));
+    }
+    Ok(())
+}
+
+/// Whether an upload could work, asked before its data is sent: an upload
+/// that is refused while the browser is still sending may look like a broken
+/// connection to it. With `sha256`, returns the file's virtual path if an
+/// earlier attempt did arrive.
+async fn upload_check(
+    State(cfg): State<AppState>,
+    Query(q): Query<UploadCheckQuery>,
+) -> ApiResult<Json<Option<String>>> {
+    ensure_writable(&cfg)?;
+    ensure_within_limit(&cfg, q.size)?;
+    let sha256 = q.sha256.as_deref().map(valid_sha256).transpose()?;
+    let (subdirs, name) = fsops::split_upload_path(&q.rel)?;
+    let subdirs: Vec<OsString> = subdirs.into_iter().map(OsString::from).collect();
+    blocking(move || {
+        if let Some(sha256) = sha256 {
+            let vdir = upload_dir(&q.path, &subdirs)?;
+            // Without its folder, it can't be there.
+            if let Ok(dir) = fsops::open_dir(&cfg.root, &vdir) {
+                if let Some(found) = fsops::find_identical(&dir, name.as_ref(), q.size, &sha256) {
+                    return Ok(Some(vjoin(&vdir, &fsops::encode_name(&found))));
+                }
+            }
+        }
+        ensure_space(&fsops::nearest_dir(&cfg.root, &q.path, &subdirs)?, q.size)?;
+        Ok(None)
+    })
+    .await
+    .map(Json)
+}
+
+/// The virtual path of the folder `subdirs` below `base`.
+fn upload_dir(base: &str, subdirs: &[OsString]) -> ApiResult<String> {
+    Ok(subdirs.iter().fold(fsops::normalize_virtual(base)?, |acc, d| vjoin(&acc, &fsops::encode_name(d))))
+}
+
 /// Uploads one file sent as the raw request body, and only puts it in place
 /// if it arrived complete: the size and SHA-256 the client announced must
 /// match what was received. Until then it is a hidden temp file, which is
 /// deleted if anything goes wrong (including the client going away).
 /// Returns the file's virtual path.
-async fn upload(State(cfg): State<AppState>, Query(q): Query<UploadQuery>, body: Body) -> ApiResult<Json<String>> {
+async fn upload(
+    State(cfg): State<AppState>,
+    user: User,
+    Query(q): Query<UploadQuery>,
+    body: Body,
+) -> ApiResult<Json<String>> {
     use futures_util::StreamExt;
     use sha2::{Digest, Sha256};
 
     ensure_writable(&cfg)?;
-    let expected = q.sha256.to_ascii_lowercase();
-    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ApiError::bad_request("Invalid checksum"));
-    }
-    if cfg.max_upload > 0 && q.size > cfg.max_upload {
-        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "The file is larger than the upload limit"));
-    }
+    let expected = valid_sha256(&q.sha256)?;
+    ensure_within_limit(&cfg, q.size)?;
     let (subdirs, name) = fsops::split_upload_path(&q.rel)?;
     let subdirs: Vec<OsString> = subdirs.into_iter().map(OsString::from).collect();
-    let vdir = subdirs.iter().fold(fsops::normalize_virtual(&q.path)?, |acc, d| vjoin(&acc, &fsops::encode_name(d)));
+    let vdir = upload_dir(&q.path, &subdirs)?;
     let base = q.path.clone();
     let dir = Arc::new(blocking(move || fsops::make_dirs(&cfg.root, &base, &subdirs)).await?);
+    if q.retry {
+        // Before looking for space, which the finished file may have taken.
+        let (d, name, sha256) = (dir.clone(), name.clone(), expected.clone());
+        let found = blocking(move || Ok(fsops::find_identical(&d, name.as_ref(), q.size, &sha256))).await?;
+        if let Some(found) = found {
+            return Ok(Json(vjoin(&vdir, &fsops::encode_name(&found))));
+        }
+    }
     let d = dir.clone();
     // The guard is made along with the file: if the client goes away before
     // this returns, dropping the result deletes the file.
+    let size = q.size;
     let (file, tmp, mut guard) = blocking(move || {
+        ensure_space(&d, size)?; // Say so now, not when the disk is full.
         let (file, tmp) = fsops::create_temp(&d)?;
         let guard = TempGuard { dir: d, name: Some(tmp.clone()) };
         Ok((file, tmp, guard))
@@ -764,24 +961,29 @@ async fn upload(State(cfg): State<AppState>, Query(q): Query<UploadQuery>, body:
     file.sync_all().await?;
     drop(file);
 
-    let size = q.size;
-    let final_name = blocking(move || {
+    let path = blocking(move || {
         let name = OsString::from(name);
+        let vpath = |name: &OsString| vjoin(&vdir, &fsops::encode_name(name));
+        // The earlier attempt may have been finishing until now.
         let existing = if q.retry { fsops::find_identical(&dir, &name, size, &expected) } else { None };
-        let got = match existing {
+        let path = match existing {
             Some(existing) => {
                 let _ = dir.unlink(&tmp);
-                existing
+                vpath(&existing)
             }
             // Never replaces an existing file, even one created meanwhile.
-            None => fsops::rename_unique(&dir, &tmp, &dir, &name)?,
+            None => {
+                let path = vpath(&fsops::rename_unique(&dir, &tmp, &dir, &name)?);
+                activity!(user, "upload", path, size, "done");
+                path
+            }
         };
         dir.sync()?; // The name; the content is synced already.
-        Ok(got)
+        Ok(path)
     })
     .await?;
     guard.name = None;
-    Ok(Json(vjoin(&vdir, &fsops::encode_name(&final_name))))
+    Ok(Json(path))
 }
 
 #[cfg(test)]
@@ -910,6 +1112,25 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::fs;
 
+    fn config(root: &Path) -> Config {
+        Config {
+            root: Root::open(root, trash::DIR).unwrap(),
+            root_name: "Storage".into(),
+            read_only: false,
+            trash: true,
+            trash_days: 30,
+            places: Vec::new(),
+            upload_parallel: 3,
+            max_upload: 0,
+            allowed_hosts: Vec::new(),
+            user_header: None,
+            jobs: Jobs::new(),
+            app_csp: HeaderValue::from_static("default-src 'self'"),
+            version: None,
+            commit: None,
+        }
+    }
+
     /// A server for a folder with `docs/a.txt` in it.
     struct Server {
         tmp: tempfile::TempDir,
@@ -943,20 +1164,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             fs::create_dir(tmp.path().join("docs")).unwrap();
             fs::write(tmp.path().join("docs/a.txt"), b"hello").unwrap();
-            let mut cfg = Config {
-                root: Root::open(tmp.path(), trash::DIR).unwrap(),
-                root_name: "Storage".into(),
-                read_only: false,
-                trash: true,
-                trash_days: 30,
-                places: Vec::new(),
-                upload_parallel: 3,
-                max_upload: 0,
-                allowed_hosts: Vec::new(),
-                app_csp: HeaderValue::from_static("default-src 'self'"),
-                version: None,
-                commit: None,
-            };
+            let mut cfg = config(tmp.path());
             change(&mut cfg);
             let app = app(Arc::new(cfg), Path::new("/nonexistent"));
             Server { tmp, app }
@@ -1109,6 +1317,8 @@ mod tests {
     async fn uploads_that_are_not_allowed() {
         let s = Server::with(|c| c.max_upload = 4);
         assert_eq!(s.put("big", b"12345", "12345".into()).await.status, StatusCode::PAYLOAD_TOO_LARGE);
+        let info: Info = serde_json::from_slice(&s.get("/api/info", &[]).await.body).unwrap();
+        assert_eq!(info.max_upload, 4);
         assert_eq!(s.put("fits", b"1234", "1234".into()).await.path(), "/docs/fits");
         assert_eq!(s.put("../out", b"x", "x".into()).await.status, StatusCode::BAD_REQUEST);
         assert_eq!(s.put("a.txt/x", b"x", "x".into()).await.status, StatusCode::CONFLICT);
@@ -1121,6 +1331,114 @@ mod tests {
             .unwrap();
         assert_eq!(s.request(foreign).await.status, StatusCode::FORBIDDEN);
         assert_eq!(s.docs(), ["a.txt", "fits"]);
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_does_not_fit_is_refused_at_once() {
+        let s = Server::new();
+        let uri = format!("/api/upload?path=/docs&rel=big&size={}&sha256={}", u64::MAX / 2, "0".repeat(64));
+        // Its data never comes: the answer doesn't wait for it.
+        let body = Body::from_stream(stream::pending::<Result<Bytes, std::io::Error>>());
+        let r = s.request(Request::put(uri).body(body).unwrap()).await;
+        assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(s.docs(), ["a.txt"]);
+    }
+
+    #[tokio::test]
+    async fn uploads_can_be_checked_first() {
+        let s = Server::with(|c| c.max_upload = u64::MAX / 2);
+        let check = |rel: &str, size: u64, more: String| {
+            let uri = format!("/api/upload/check?path=/docs&rel={rel}&size={size}{more}");
+            let s = &s;
+            async move {
+                let r = s.get(&uri, &[]).await;
+                (r.status, serde_json::from_slice::<Option<String>>(&r.body).ok().flatten())
+            }
+        };
+        assert_eq!(check("new/deep/x", 5, String::new()).await, (StatusCode::OK, None));
+        assert_eq!(s.docs(), ["a.txt"], "a check creates nothing");
+        assert_eq!(check("x", u64::MAX / 2, String::new()).await.0, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(check("new/x", u64::MAX / 2, String::new()).await.0, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(check("x", u64::MAX, String::new()).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(check("../x", 5, String::new()).await.0, StatusCode::BAD_REQUEST);
+        // Did an earlier attempt arrive?
+        let sha = |b: &[u8]| format!("&sha256={}", fsops::hex(&Sha256::digest(b)));
+        assert_eq!(check("a.txt", 5, sha(b"hello")).await, (StatusCode::OK, Some("/docs/a.txt".into())));
+        assert_eq!(check("a.txt", 5, sha(b"other")).await, (StatusCode::OK, None));
+        assert_eq!(check("new/a.txt", 5, sha(b"hello")).await, (StatusCode::OK, None));
+    }
+
+    /// Its data isn't needed again, nor space for it.
+    #[tokio::test]
+    async fn a_retry_finds_the_file_before_anything_else() {
+        let s = Server::new();
+        let body = Body::from_stream(stream::pending::<Result<Bytes, std::io::Error>>());
+        assert_eq!(s.put("a.txt&retry=true", b"hello", body).await.path(), "/docs/a.txt");
+        assert_eq!(s.docs(), ["a.txt"]);
+    }
+
+    #[tokio::test]
+    async fn long_operations_are_jobs() {
+        let s = Server::new();
+        let post = |uri: &str, body: &str| {
+            let req = Request::post(uri).header("content-type", "application/json");
+            s.request(req.body(Body::from(body.to_string())).unwrap())
+        };
+        let job = |r: Reply| -> Job {
+            assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+            serde_json::from_slice(&r.body).unwrap()
+        };
+        let copy = r#"{"paths":["/docs/a.txt","/docs/none"],"dest":"/","op":"copy"}"#;
+        let started = job(post("/api/transfer", copy).await);
+        // Short ones are over with the first answer.
+        let report = started.report.clone().unwrap();
+        assert_eq!((report.done, report.errors.len(), report.cancelled), (1, 1, false));
+        assert_eq!((started.items, started.items_done, started.entries, started.bytes), (2, 1, 1, 5));
+        assert_eq!(s.read("a.txt"), b"hello");
+        // Asked for again, and cancelled too late.
+        let uri = format!("/api/jobs/{}", started.id);
+        assert_eq!(job(s.get(&uri, &[]).await), started);
+        assert_eq!(job(post(&format!("{uri}/cancel"), "").await), started);
+        assert_eq!(s.get("/api/jobs/x", &[]).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(post("/api/jobs/x/cancel", "").await.status, StatusCode::NOT_FOUND);
+
+        // What can't start says so right away.
+        let nowhere = r#"{"paths":["/docs/a.txt"],"dest":"/none","op":"move"}"#;
+        assert_eq!(post("/api/transfer", nowhere).await.status, StatusCode::NOT_FOUND);
+
+        let trashed = job(post("/api/trash", r#"{"paths":["/a.txt"]}"#).await).report.unwrap().ids;
+        let ids = serde_json::json!({ "ids": trashed }).to_string();
+        assert_eq!(job(post("/api/trash/restore", &ids).await).report.unwrap().ids, ["/a.txt"]);
+        assert_eq!(job(post("/api/trash", r#"{"paths":["/a.txt"]}"#).await).items_done, 1);
+        assert_eq!(job(post("/api/trash/empty", "").await).report.unwrap().done, 1);
+        assert_eq!(job(post("/api/delete", r#"{"paths":["/docs"]}"#).await).entries, 2);
+        assert!(!s.tmp.path().join("docs").exists());
+    }
+
+    #[tokio::test]
+    async fn the_user_comes_from_the_configured_header_only() {
+        let user = |header: Option<HeaderName>| async move {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = config(tmp.path());
+            cfg.user_header = header;
+            let (mut parts, ()) = Request::get("/").header("x-forwarded-user", "amy").body(()).unwrap().into_parts();
+            let Ok(User(name)) = User::from_request_parts(&mut parts, &Arc::new(cfg)).await;
+            name
+        };
+        assert_eq!(user(Some("X-Forwarded-User".parse().unwrap())).await.as_deref(), Some("amy"));
+        assert_eq!(user(Some("X-Other".parse().unwrap())).await, None);
+        assert_eq!(user(None).await, None);
+    }
+
+    #[tokio::test]
+    async fn browsers_ask_whether_what_they_kept_is_current() {
+        let s = Server::new();
+        let uri = "/api/download?path=/docs/a.txt&inline=true&v=1-5";
+        let r = s.get(uri, &[]).await;
+        assert_eq!((r.status, r.header("cache-control")), (StatusCode::OK, "private, no-cache"));
+        let r = s.get(uri, &[("if-none-match", r.header("etag"))]).await;
+        assert_eq!((r.status, r.header("cache-control")), (StatusCode::NOT_MODIFIED, "private, no-cache"));
+        assert_eq!(s.get("/", &[]).await.header("cache-control"), "no-cache");
     }
 
     #[tokio::test]

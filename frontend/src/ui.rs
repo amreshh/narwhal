@@ -2,6 +2,7 @@
 //! context menu, dialogs and status bar.
 
 use crate::columns::ColumnsView;
+use crate::jobs::JobRows;
 use crate::quicklook::{self, QuickLook};
 use crate::trash::{self, TrashView};
 use crate::{
@@ -32,6 +33,7 @@ pub fn App() -> impl IntoView {
     st.enter(0, start);
     st.refresh_info();
     crate::upload::guard_unload(st);
+    crate::jobs::resume(st);
 
     Effect::new(move |_| st.save_prefs());
     Effect::new(move |_| {
@@ -101,6 +103,7 @@ pub fn App() -> impl IntoView {
                     </Show>
                 </main>
             </div>
+            <JobRows />
             <StatusBar />
             <ContextMenu />
             <DialogHost />
@@ -752,7 +755,11 @@ fn PaneView(idx: usize) -> impl IntoView {
                         Some(view! { <div class="placeholder">"Loading…"</div> }.into_any())
                     } else if empty {
                         let text = if p.results.with(|r| r.is_some()) {
-                            "No matching files found"
+                            if p.results_partial.get() {
+                                "Nothing found so far, but there are too many files here to look at all of them"
+                            } else {
+                                "No matching files found"
+                            }
                         } else if p.filter.with(|f| f.as_deref().map(|f| !f.is_empty()).unwrap_or(false)) {
                             "No items match the filter"
                         } else {
@@ -896,6 +903,7 @@ fn SearchBar(idx: usize) -> impl IntoView {
         }
     });
     let count = move || p.results.with(|r| r.as_ref().map(|r| util::plural(r.len(), "result", "results")));
+    let partial = move || p.results.with(|r| r.is_some()) && p.results_partial.get();
     view! {
         <div class="bar searchbar">
             <span class="ic" inner_html=icons::SEARCH></span>
@@ -911,6 +919,14 @@ fn SearchBar(idx: usize) -> impl IntoView {
                 }
             />
             <span class="hint">{count}</span>
+            <Show when=partial>
+                <span
+                    class="hint partial"
+                    title="The search stopped early: there are too many results, or too many files to look at. Search for a longer name, or in a smaller folder."
+                >
+                    "Not all shown"
+                </span>
+            </Show>
             {tool_button(icons::CLOSE, "Close search", move || st.close_search(idx))}
         </div>
     }
@@ -1099,7 +1115,7 @@ fn Item(idx: usize, pos: usize, entry: Entry) -> impl IntoView {
     };
 
     let icon_svg = icons::file_icon(&entry);
-    let thumb = util::is_thumbnailable(&entry).then(|| api::download_url(&entry.path, true));
+    let thumb = util::is_thumbnailable(&entry).then(|| api::preview_url(&entry));
     let icon = move || {
         let use_thumb = st.previews.get() && st.view.get() == ViewMode::Icons;
         match (&thumb, use_thumb) {

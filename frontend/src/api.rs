@@ -4,8 +4,8 @@
 use crate::upload::Cancel;
 use gloo_net::http::{Request, Response};
 use narwhal_shared::{
-    CreateReq, DeleteReq, Entry, ErrorBody, Info, Listing, OpReport, RenameReq, SizeReport, TransferOp, TransferReq,
-    TrashItem, TrashReq,
+    CreateReq, DeleteReq, Entry, ErrorBody, Info, Job, Listing, RenameReq, SearchReport, SizeReport, TransferOp,
+    TransferReq, TrashItem, TrashReq,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::{cell::Cell, rc::Rc};
@@ -39,17 +39,27 @@ async fn get<T: DeserializeOwned>(url: &str) -> ApiResult<T> {
     parse(resp).await
 }
 
+/// Ends a request when it's dropped.
+struct AbortOnDrop(AbortController);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort(); // Does nothing once the answer is in.
+    }
+}
+
+/// A GET request that ends when this future, or later the guard that comes
+/// with the response, is dropped. Keep the guard until the body is read.
+async fn send_abortable(url: &str) -> ApiResult<(Response, AbortOnDrop)> {
+    let request = AbortOnDrop(AbortController::new().map_err(js_err)?);
+    let resp = Request::get(url).abort_signal(Some(&request.0.signal())).send().await.map_err(|e| e.to_string())?;
+    Ok((resp, request))
+}
+
 /// `get` for what can take the server long. When this future is dropped, so
 /// is the request, and the server stops working on it.
 async fn get_abortable<T: DeserializeOwned>(url: &str) -> ApiResult<T> {
-    struct AbortOnDrop(AbortController);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort(); // Does nothing once the answer is in.
-        }
-    }
-    let request = AbortOnDrop(AbortController::new().map_err(js_err)?);
-    let resp = Request::get(url).abort_signal(Some(&request.0.signal())).send().await.map_err(|e| e.to_string())?;
+    let (resp, _request) = send_abortable(url).await?;
     parse(resp).await
 }
 
@@ -66,7 +76,7 @@ pub async fn list(path: &str) -> ApiResult<Listing> {
     get(&format!("api/list?path={}", enc(path))).await
 }
 
-pub async fn search(path: &str, q: &str) -> ApiResult<Vec<Entry>> {
+pub async fn search(path: &str, q: &str) -> ApiResult<SearchReport> {
     get_abortable(&format!("api/search?path={}&q={}", enc(path), enc(q))).await
 }
 
@@ -86,11 +96,24 @@ pub async fn rename(path: &str, new_name: &str) -> ApiResult<String> {
     post("api/rename", &RenameReq { path: path.into(), new_name: new_name.into() }).await
 }
 
-pub async fn delete(paths: Vec<String>) -> ApiResult<OpReport> {
+/// The state of a job; None if the server doesn't know it (any more).
+pub async fn job(id: &str) -> ApiResult<Option<Job>> {
+    let resp = Request::get(&format!("api/jobs/{}", enc(id))).send().await.map_err(|e| e.to_string())?;
+    if resp.status() == 404 {
+        return Ok(None);
+    }
+    parse(resp).await.map(Some)
+}
+
+pub async fn cancel_job(id: &str) -> ApiResult<Job> {
+    post(&format!("api/jobs/{}/cancel", enc(id)), &()).await
+}
+
+pub async fn delete(paths: Vec<String>) -> ApiResult<Job> {
     post("api/delete", &DeleteReq { paths }).await
 }
 
-pub async fn transfer(paths: Vec<String>, dest: &str, op: TransferOp) -> ApiResult<OpReport> {
+pub async fn transfer(paths: Vec<String>, dest: &str, op: TransferOp) -> ApiResult<Job> {
     post("api/transfer", &TransferReq { paths, dest: dest.into(), op }).await
 }
 
@@ -99,25 +122,32 @@ pub async fn trash_list() -> ApiResult<Vec<TrashItem>> {
 }
 
 /// Move items to the Trash; the report's `ids` are their Trash ids.
-pub async fn trash(paths: Vec<String>) -> ApiResult<OpReport> {
+pub async fn trash(paths: Vec<String>) -> ApiResult<Job> {
     post("api/trash", &DeleteReq { paths }).await
 }
 
 /// Put Trash items back; the report's `ids` are the restored paths.
-pub async fn trash_restore(ids: Vec<String>) -> ApiResult<OpReport> {
+pub async fn trash_restore(ids: Vec<String>) -> ApiResult<Job> {
     post("api/trash/restore", &TrashReq { ids }).await
 }
 
-pub async fn trash_purge(ids: Vec<String>) -> ApiResult<OpReport> {
+pub async fn trash_purge(ids: Vec<String>) -> ApiResult<Job> {
     post("api/trash/purge", &TrashReq { ids }).await
 }
 
-pub async fn trash_empty() -> ApiResult<OpReport> {
+pub async fn trash_empty() -> ApiResult<Job> {
     post("api/trash/empty", &()).await
 }
 
 pub fn download_url(path: &str, inline: bool) -> String {
     format!("api/download?path={}{}", enc(path), if inline { "&inline=true" } else { "" })
+}
+
+/// `download_url` for showing a file in the page. It changes with the file:
+/// an open page would show the old content of a URL it has shown before,
+/// without asking the server.
+pub fn preview_url(e: &Entry) -> String {
+    format!("{}&v={}-{}", download_url(&e.path, true), e.modified.unwrap_or(0), e.size)
 }
 
 /// The first `n` bytes of a file (fewer if it is shorter).
@@ -149,10 +179,25 @@ pub enum SendError {
     /// Worth another try: the connection broke, the server was briefly
     /// unavailable, or the data arrived damaged (`damaged`).
     Retry { msg: String, damaged: bool },
-    /// Trying again won't help (e.g. read-only storage, invalid name).
+    /// Trying again won't help (e.g. read-only storage, invalid name, full disk).
     Fatal(String),
     /// The user cancelled it.
     Cancelled,
+}
+
+/// Ask whether an upload could work before sending its data: refused in the
+/// middle of that, it may look like a broken connection, which is retried.
+/// With the checksum, returns the file's path if an earlier attempt arrived.
+/// It has no time limit of its own; dropping this future ends the request.
+pub async fn check_upload(dir: &str, rel: &str, size: f64, sha256: Option<&str>) -> Result<Option<String>, SendError> {
+    let sha256 = sha256.map(|s| format!("&sha256={s}")).unwrap_or_default();
+    let url = format!("api/upload/check?path={}&rel={}&size={}{sha256}", enc(dir), enc(rel), size as u64);
+    // Anything else is for the upload itself to find out.
+    let Ok((resp, _request)) = send_abortable(&url).await else { return Ok(None) };
+    match resp.status() {
+        413 | 507 => Err(SendError::Fatal(parse::<Option<String>>(resp).await.err().unwrap_or_default())),
+        _ => Ok(parse(resp).await.unwrap_or(None)),
+    }
 }
 
 /// How long an upload may go without progress before it is given up on.
@@ -162,7 +207,7 @@ const STALL_MS: f64 = 60_000.0;
 /// still writes the file to disk, compares it with an earlier attempt's, and
 /// may get it from a proxy that collects uploads first: 10 minutes, and more
 /// for a large file (as if that went at 10 MB/s).
-fn answer_ms(size: f64) -> f64 {
+pub fn answer_ms(size: f64) -> f64 {
     600_000.0 + size / 10_000.0
 }
 
@@ -264,6 +309,7 @@ pub async fn upload_file(
         .unwrap_or_else(|_| format!("Upload failed (HTTP {status})"));
     Err(match status {
         422 => SendError::Retry { msg, damaged: true },
+        507 => SendError::Fatal(msg), // The disk is full.
         0 | 408 | 429 | 500..=599 => SendError::Retry { msg, damaged: false },
         _ => SendError::Fatal(msg),
     })

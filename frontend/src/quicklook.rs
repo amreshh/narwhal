@@ -73,7 +73,7 @@ pub fn QuickLook() -> impl IntoView {
     move || {
         let (pos, count, entry) = item.get()?;
         let kind = util::preview_kind(&entry);
-        let url = api::download_url(&entry.path, true);
+        let url = api::preview_url(&entry);
         let body = match kind {
             Some(PreviewKind::Image) => view! { <img class="ql-img" src=url alt="" draggable="false" /> }.into_any(),
             Some(PreviewKind::Video) => {

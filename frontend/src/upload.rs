@@ -9,12 +9,12 @@
 //! while an upload runs. Files added during an upload join its queue, and
 //! any file can be cancelled until it has arrived.
 
-use crate::{api, state::*};
-use futures::future::join_all;
+use crate::{api, state::*, util};
+use futures::future::{join_all, select, Either};
 use leptos::prelude::*;
 use narwhal_shared::OpReport;
 use sha2::{Digest, Sha256};
-use std::{cell::Cell, cell::RefCell, rc::Rc};
+use std::{cell::Cell, cell::RefCell, pin::pin, rc::Rc};
 use wasm_bindgen_futures::JsFuture;
 
 /// Attempts per file before giving up.
@@ -23,6 +23,11 @@ const ATTEMPTS: u32 = 5;
 const BACKOFF: [i32; 4] = [1, 3, 6, 12];
 /// How long to wait for a lost network connection to come back.
 const OFFLINE_WAIT_MS: f64 = 30.0 * 60.0 * 1000.0;
+/// Files from this size on are checked with the server before they're hashed
+/// and sent. Smaller ones are sent as fast as asked about.
+const CHECK_FROM: f64 = 8.0 * 1024.0 * 1024.0;
+/// How long the first check may take. The upload goes on without an answer.
+const CHECK_MS: f64 = 15_000.0;
 /// Bytes hashed per step (the page stays responsive in between).
 const HASH_CHUNK: f64 = 8.0 * 1024.0 * 1024.0;
 
@@ -141,6 +146,24 @@ async fn sha256(file: &web_sys::File, cancel: &Cancel) -> Result<String, Stop> {
         }
     }
     Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Ask the server whether the file can be uploaded, or (with its checksum)
+/// whether it arrived already: then its path is returned. Without an answer
+/// in time, the upload itself has to find out. Ends when it's cancelled.
+async fn check(job: &Job, sha256: Option<&str>) -> Result<Option<String>, Stop> {
+    let size = job.file.size();
+    // To compare checksums, the server may have to read a large file.
+    let limit = if sha256.is_some() { api::answer_ms(size) } else { CHECK_MS };
+    let answer = pin!(api::check_upload(&job.dest, &job.rel, size, sha256));
+    let time_up = pin!(pause(limit as i32, &job.cancel));
+    // The one that loses is dropped, which ends the request.
+    match select(answer, time_up).await {
+        Either::Left((Ok(path), _)) => Ok(path),
+        Either::Left((Err(api::SendError::Fatal(msg)), _)) => Err(Stop::Failed(msg)),
+        Either::Left((Err(_), _)) => Ok(None),
+        Either::Right((res, _)) => res.map(|()| None),
+    }
 }
 
 /// A file waiting in (or taken from) the queue. Its index matches the
@@ -306,13 +329,28 @@ async fn send_one(st: AppState, n: usize, job: &Job) -> Result<String, Stop> {
 
 async fn send_with_retries(st: AppState, n: usize, job: &Job) -> Result<String, Stop> {
     let Job { dest, rel, file, cancel } = job;
+    // The server refuses it anyway, but only after all of it was hashed.
+    let limit = st.info.with_untracked(|i| i.as_ref().map(|i| i.max_upload).unwrap_or(0));
+    if limit > 0 && file.size() > limit as f64 {
+        return Err(Stop::Failed(format!("The file is larger than the upload limit ({})", util::format_size(limit))));
+    }
     set_state(st, n, FileState::Checking);
+    if file.size() >= CHECK_FROM {
+        check(job, None).await?;
+    }
     let mut sha = sha256(file, cancel).await?;
     for attempt in 1..=ATTEMPTS {
+        if attempt > 1 {
+            // It may have arrived (only the answer got lost), or the disk may
+            // have become full.
+            if let Some(path) = check(job, Some(&sha)).await? {
+                return Ok(path);
+            }
+        }
         set_state(st, n, FileState::Sending);
         set_loaded(st, n, 0.0);
-        // After a failed attempt the file may have arrived anyway (only
-        // the answer got lost); the server then reuses it.
+        // Should an earlier attempt have arrived after all, the server
+        // reuses that file.
         let res = api::upload_file(dest, rel, file, &sha, attempt > 1, cancel, move |b| set_loaded(st, n, b)).await;
         let (msg, damaged) = match res {
             Ok(path) => return Ok(path),

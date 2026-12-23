@@ -400,7 +400,7 @@ const TEXT_PREVIEW_BYTES: u64 = 64 * 1024;
 fn FilePreview(idx: usize, entry: Entry) -> impl IntoView {
     let st = use_st();
     let kind = util::preview_kind(&entry).filter(|_| st.previews.get_untracked());
-    let url = api::download_url(&entry.path, true);
+    let url = api::preview_url(&entry);
     let icon = || view! { <span class="fi-wrap" inner_html=icons::file_icon(&entry)></span> };
     let wide = matches!(kind, Some(PreviewKind::Video | PreviewKind::Pdf | PreviewKind::Text | PreviewKind::Office));
     let big = match kind {

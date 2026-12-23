@@ -7,15 +7,16 @@
 
 use crate::confined::{self, Dir, Found, Meta, Root};
 use crate::error::{ApiError, ApiResult};
+use crate::jobs::Task;
 use narwhal_shared::{
     raw_byte, raw_char, shown, vjoin, vname, CreateReq, DiskInfo, Entry, EntryKind, Listing, OpReport, Place,
-    RenameReq, SizeReport, TransferOp, TransferReq, MAX_CHILDREN,
+    RenameReq, SearchReport, SizeReport, TransferOp, MAX_CHILDREN,
 };
 use rustix::fs::FileType;
 use rustix::io::Errno;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Permissions};
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
@@ -26,6 +27,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Hard cap on entries visited by a recursive search or size walk.
 const WALK_LIMIT: usize = 500_000;
+
+/// Longest name of a file or folder, in bytes.
+const NAME_MAX: usize = 255;
 
 /// Seconds since the Unix epoch.
 pub fn now() -> i64 {
@@ -150,7 +154,10 @@ pub(crate) fn check_name(raw: &str) -> ApiResult<String> {
     if name == crate::trash::DIR {
         return Err(ApiError::bad_request("That name is reserved for the Trash"));
     }
-    if name.len() > 255 {
+    if is_temp(name) {
+        return Err(ApiError::bad_request("That name is reserved for unfinished uploads"));
+    }
+    if name.len() > NAME_MAX {
         return Err(ApiError::bad_request("Name is too long"));
     }
     Ok(name.to_string())
@@ -199,7 +206,24 @@ pub fn make_dirs(root: &Root, vbase: &str, dirs: &[OsString]) -> ApiResult<Dir> 
     Ok(dir)
 }
 
-/// `name`, then `stem (1).ext`, `stem (2).ext`, ... (endless).
+/// The folder an upload to `dirs` below `vbase` goes to, or as much of the
+/// way there as exists already.
+pub fn nearest_dir(root: &Root, vbase: &str, dirs: &[OsString]) -> ApiResult<Dir> {
+    let mut names = names(vbase)?;
+    let mut dir = root.open_dir(&names)?;
+    for d in dirs {
+        names.push(d.clone());
+        match root.open_dir(&names) {
+            Ok(sub) => dir = sub,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(dir)
+}
+
+/// `name`, then `stem (1).ext`, `stem (2).ext`, ... (endless). The stem is
+/// shortened where the name would get too long.
 fn name_candidates(name: &OsStr) -> impl Iterator<Item = OsString> + '_ {
     let bytes = name.as_bytes();
     let (stem, ext) = match bytes.iter().rposition(|&b| b == b'.') {
@@ -207,11 +231,26 @@ fn name_candidates(name: &OsStr) -> impl Iterator<Item = OsString> + '_ {
         _ => (bytes, &b""[..]),
     };
     std::iter::once(name.to_owned()).chain((1u64..).map(move |n| {
-        let mut v = stem.to_vec();
-        v.extend_from_slice(format!(" ({n})").as_bytes());
+        let suffix = format!(" ({n})");
+        // An "extension" that leaves no room for a stem isn't one.
+        let (stem, ext) = if suffix.len() + ext.len() + 4 > NAME_MAX { (bytes, &b""[..]) } else { (stem, ext) };
+        let mut v = shorten(stem, NAME_MAX - suffix.len() - ext.len()).to_vec();
+        v.extend_from_slice(suffix.as_bytes());
         v.extend_from_slice(ext);
         OsString::from_vec(v)
     }))
+}
+
+/// At most `max` bytes of a name, without cutting a UTF-8 character in two.
+fn shorten(name: &[u8], max: usize) -> &[u8] {
+    if name.len() <= max {
+        return name;
+    }
+    let continues = |i: usize| name[i] & 0xC0 == 0x80;
+    // A character has at most three more bytes. (In names that aren't UTF-8,
+    // anything goes.)
+    let cut = (max.saturating_sub(3)..=max).rev().find(|&i| !continues(i)).unwrap_or(max);
+    &name[..cut]
 }
 
 /// `name` if it is free in `dir`, otherwise `stem (1).ext`, `stem (2).ext`, ...
@@ -225,7 +264,6 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn file_sha256(mut file: File) -> io::Result<String> {
-    use io::Read;
     use sha2::{Digest, Sha256};
     // sha2 0.11 hashers no longer implement io::Write, so no io::copy.
     let mut hasher = Sha256::new();
@@ -275,9 +313,14 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const TEMP_PREFIX: &str = ".narwhal-upload-";
 
 /// An unfinished upload or copy (a file, or a folder being copied). Hidden
-/// from listings and searches.
+/// from listings and searches, and removed when old, so nothing else may get
+/// such a name (see `new_temp`).
 fn is_temp(name: &str) -> bool {
-    name.starts_with(TEMP_PREFIX) && name.ends_with(".part")
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(TEMP_PREFIX)
+        .and_then(|n| n.strip_suffix(".part"))
+        .and_then(|n| n.split_once('-'))
+        .is_some_and(|(pid, seq)| number(pid) && number(seq))
 }
 
 /// Temp entries of uploads and copies that were cut off by a server restart
@@ -462,19 +505,42 @@ fn both_listed(dir: &Dir, a: &OsStr, b: &OsStr) -> io::Result<bool> {
     Ok(listed(a) && listed(b))
 }
 
-pub fn delete(root: &Root, paths: &[String]) -> OpReport {
+/// Do `one` for each of `items`, until `task` is cancelled. Errors are
+/// reported with what `name` makes of the item.
+pub(crate) fn for_each(
+    items: &[String],
+    task: &Task,
+    name: impl Fn(&str) -> String,
+    one: impl Fn(&str) -> ApiResult<()>,
+) -> OpReport {
     let mut report = OpReport::default();
-    for vp in paths {
-        let result = locate(root, vp).and_then(|loc| match loc {
-            None => Err(ApiError::forbidden("The root folder cannot be deleted")),
-            Some((dir, name)) => dir.remove(&name).map_err(ApiError::from),
-        });
-        match result {
-            Ok(()) => report.done += 1,
-            Err(e) => report.errors.push(format!("{}: {}", label(vp), e.message)),
+    for item in items {
+        match task.check().map_err(ApiError::from).and_then(|()| one(item)) {
+            Ok(()) => {
+                report.done += 1;
+                task.item_done();
+            }
+            Err(_) if task.stopped() => {
+                report.cancelled = true;
+                break;
+            }
+            Err(e) => report.errors.push(format!("{}: {}", name(item), e.message)),
         }
     }
     report
+}
+
+/// Delete `name` in `dir`, unless `task` is cancelled: then what is deleted
+/// by then is gone.
+pub(crate) fn remove(dir: &Dir, name: &OsStr, task: &Task) -> io::Result<()> {
+    dir.remove_while(name, &|| task.check(), &|| task.entry_done())
+}
+
+pub fn delete(root: &Root, paths: &[String], task: &Task) -> OpReport {
+    for_each(paths, task, label, |vp| match locate(root, vp)? {
+        None => Err(ApiError::forbidden("The root folder cannot be deleted")),
+        Some((dir, name)) => Ok(remove(&dir, &name, task)?),
+    })
 }
 
 /// Copy `name` in `from` (a file, symlink or folder tree) to `to_name` in
@@ -482,10 +548,10 @@ pub fn delete(root: &Root, paths: &[String]) -> OpReport {
 /// Returns the name it got.
 ///
 /// The copy is made under a hidden temp name and renamed once it is
-/// complete, so a copy that fails, or is cut off with the server, never
-/// looks like a finished one.
-pub fn copy(from: &Dir, name: &OsStr, to: &Dir, to_name: &OsStr) -> io::Result<OsString> {
-    copy_as(from, name, to, to_name, OnDisk::Later)
+/// complete, so a copy that fails, is cancelled, or is cut off with the
+/// server, never looks like a finished one.
+pub fn copy(from: &Dir, name: &OsStr, to: &Dir, to_name: &OsStr, task: &Task) -> io::Result<OsString> {
+    copy_as(from, name, to, to_name, OnDisk::Later, task)
 }
 
 /// When a copy has to be on disk.
@@ -497,16 +563,16 @@ enum OnDisk {
     Now,
 }
 
-fn copy_as(from: &Dir, name: &OsStr, to: &Dir, to_name: &OsStr, sync: OnDisk) -> io::Result<OsString> {
+fn copy_as(from: &Dir, name: &OsStr, to: &Dir, to_name: &OsStr, sync: OnDisk, task: &Task) -> io::Result<OsString> {
     let meta = from.lstat(name)?;
     let (filled, tmp) = match meta.kind {
         // New folders stay private until they get the source's mode.
         FileType::Directory => {
             let ((), tmp) = new_temp(|tmp| to.mkdir(tmp, 0o700))?;
-            (copy_tree(from.open_dir(name), &meta, to, &tmp, sync), tmp)
+            (copy_tree(from.open_dir(name), &meta, to, &tmp, sync, task), tmp)
         }
         _ => {
-            let (filled, tmp) = new_temp(|tmp| match copy_entry(from, name, &meta, to, tmp, sync) {
+            let (filled, tmp) = new_temp(|tmp| match copy_entry(from, name, &meta, to, tmp, sync, task) {
                 // Not created: try another name, or give up.
                 Err(CopyError::Create(e)) => Err(e),
                 Err(CopyError::Fill(e)) => Ok(Err(e)),
@@ -550,31 +616,52 @@ impl From<CopyError> for io::Error {
     }
 }
 
+/// Bytes copied before looking whether to go on.
+const COPY_STEP: u64 = 64 << 20;
+
 /// Copy one entry that is not a folder to `to_name`, which must not exist.
-fn copy_entry(from: &Dir, name: &OsStr, meta: &Meta, to: &Dir, to_name: &OsStr, sync: OnDisk) -> Result<(), CopyError> {
+fn copy_entry(
+    from: &Dir,
+    name: &OsStr,
+    meta: &Meta,
+    to: &Dir,
+    to_name: &OsStr,
+    sync: OnDisk,
+    task: &Task,
+) -> Result<(), CopyError> {
     use CopyError::{Create, Fill};
     match meta.kind {
         FileType::Symlink => {
             let target = from.read_link(name).map_err(Create)?;
-            to.symlink(&target, to_name).map_err(Create)
+            to.symlink(&target, to_name).map_err(Create)?;
         }
         FileType::RegularFile => {
-            let mut src = from.open_file(name).map_err(Create)?;
+            let src = from.open_file(name).map_err(Create)?;
             let mut dst = to.create_file(to_name, 0o600).map_err(Create)?;
-            io::copy(&mut src, &mut dst).map_err(Fill)?;
+            loop {
+                task.check().map_err(Fill)?;
+                let copied = io::copy(&mut (&src).take(COPY_STEP), &mut dst).map_err(Fill)?;
+                task.copied(copied);
+                if copied < COPY_STEP {
+                    break;
+                }
+            }
             // The source's permissions, but never setuid/setgid on a copy.
             dst.set_permissions(Permissions::from_mode(meta.mode & 0o777)).map_err(Fill)?;
-            match sync {
-                OnDisk::Now => dst.sync_all().map_err(Fill),
-                OnDisk::Later => Ok(()),
+            if sync == OnDisk::Now {
+                dst.sync_all().map_err(Fill)?;
             }
         }
         // FIFOs, sockets and devices: opening a FIFO would block forever.
-        _ => Err(Create(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("\"{}\" is a special file and cannot be copied", name.display()),
-        ))),
+        _ => {
+            return Err(Create(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("\"{}\" is a special file and cannot be copied", name.display()),
+            )))
+        }
     }
+    task.entry_done();
+    Ok(())
 }
 
 /// Owner can still add to and enter the folder with this mode, so it can
@@ -586,7 +673,7 @@ fn fillable(mode: u32) -> bool {
 /// Fill the new folder `tmp` in `to` with a copy of what is in `src`, whose
 /// metadata is `meta`. Depth first and without recursion, keeping one source
 /// and one target folder per level open.
-fn copy_tree(src: io::Result<Dir>, meta: &Meta, to: &Dir, tmp: &OsStr, sync: OnDisk) -> io::Result<()> {
+fn copy_tree(src: io::Result<Dir>, meta: &Meta, to: &Dir, tmp: &OsStr, sync: OnDisk, task: &Task) -> io::Result<()> {
     struct Level {
         src: Dir,
         dst: Dir,
@@ -605,6 +692,7 @@ fn copy_tree(src: io::Result<Dir>, meta: &Meta, to: &Dir, tmp: &OsStr, sync: OnD
     let mut restrictive: Vec<(Vec<OsString>, u32)> = Vec::new();
     let mut touched = Instant::now();
     while let Some(top) = levels.last_mut() {
+        task.check()?;
         // Changes further down don't show on the temp folder itself: keep a
         // copy that takes days from being taken for a leftover.
         if touched.elapsed() > Duration::from_secs(3600) {
@@ -634,7 +722,7 @@ fn copy_tree(src: io::Result<Dir>, meta: &Meta, to: &Dir, tmp: &OsStr, sync: OnD
             Err(e) => return Err(e),
         };
         if !m.is_dir() {
-            copy_entry(&top.src, &child, &m, &top.dst, &child, sync)?;
+            copy_entry(&top.src, &child, &m, &top.dst, &child, sync, task)?;
             keep_modified(&top.dst, &child, &m);
             continue;
         }
@@ -657,13 +745,14 @@ fn copy_tree(src: io::Result<Dir>, meta: &Meta, to: &Dir, tmp: &OsStr, sync: OnD
 
 /// Move `name` to another filesystem (e.g. a second volume): copy, then
 /// delete. The copy is on disk before the source goes, so a power cut can't
-/// take both.
-fn move_across(from: &Dir, name: &OsStr, to: &Dir) -> io::Result<()> {
-    copy_as(from, name, to, name, OnDisk::Now)?;
+/// take both. Once the copy is made, it can't be cancelled any more: that
+/// would leave a part of the source.
+fn move_across(from: &Dir, name: &OsStr, to: &Dir, task: &Task) -> io::Result<()> {
+    copy_as(from, name, to, name, OnDisk::Now, task)?;
     from.remove(name)
 }
 
-fn transfer_one(root: &Root, vp: &str, dest: &Dir, op: TransferOp) -> ApiResult<()> {
+fn transfer_one(root: &Root, vp: &str, dest: &Dir, op: TransferOp, task: &Task) -> ApiResult<()> {
     let Some((src_dir, name)) = locate(root, vp)? else {
         return Err(ApiError::forbidden("The root folder cannot be moved"));
     };
@@ -681,55 +770,68 @@ fn transfer_one(root: &Root, vp: &str, dest: &Dir, op: TransferOp) -> ApiResult<
     if name == crate::trash::DIR && root.is_root(dest) {
         return Err(ApiError::bad_request("That name is reserved for the Trash"));
     }
+    if is_temp(&encode_name(&name)) {
+        return Err(ApiError::bad_request("It is an unfinished upload or copy"));
+    }
     match op {
         TransferOp::Copy => {
-            copy(&src_dir, &name, dest, &name)?;
+            copy(&src_dir, &name, dest, &name, task)?;
         }
         TransferOp::Move => match rename_unique(&src_dir, &name, dest, &name) {
             Ok(_) => {}
-            Err(e) if confined::errno(&e) == Some(Errno::XDEV) => move_across(&src_dir, &name, dest)?,
+            Err(e) if confined::errno(&e) == Some(Errno::XDEV) => move_across(&src_dir, &name, dest, task)?,
             Err(e) => return Err(e.into()),
         },
     }
     Ok(())
 }
 
-pub fn transfer(root: &Root, req: &TransferReq) -> ApiResult<OpReport> {
-    let dest = root.open_dir(&names(&req.dest)?).map_err(|e| match e.kind() {
+/// The folder to copy or move things to.
+pub fn open_dest(root: &Root, virt: &str) -> ApiResult<Dir> {
+    root.open_dir(&names(virt)?).map_err(|e| match e.kind() {
         io::ErrorKind::NotADirectory => ApiError::bad_request("Destination is not a folder"),
         _ => e.into(),
-    })?;
-    let mut report = OpReport::default();
-    for vp in &req.paths {
-        match transfer_one(root, vp, &dest, req.op) {
-            Ok(()) => report.done += 1,
-            Err(e) => report.errors.push(format!("{}: {}", label(vp), e.message)),
-        }
-    }
-    Ok(report)
+    })
+}
+
+pub fn transfer(root: &Root, paths: &[String], dest: &Dir, op: TransferOp, task: &Task) -> OpReport {
+    for_each(paths, task, label, |vp| transfer_one(root, vp, dest, op, task))
 }
 
 /// Folders still to walk: (parent, name, virtual path). Each is opened when
 /// its turn comes, so only the parents of pending folders stay open.
 type Todo = Vec<(Rc<Dir>, OsString, String)>;
 
-/// Case-insensitive recursive name search below `virt`. Does not follow
-/// symlinked folders (avoids loops). Stops early, with what it has, once
-/// `stop` is set.
-pub fn search(root: &Root, virt: &str, query: &str, limit: usize, stop: &AtomicBool) -> ApiResult<Vec<Entry>> {
+/// Case-insensitive recursive name search below `virt`, for up to `limit`
+/// results. Does not follow symlinked folders (avoids loops). Stops early,
+/// with what it has, once `stop` is set.
+pub fn search(root: &Root, virt: &str, query: &str, limit: usize, stop: &AtomicBool) -> ApiResult<SearchReport> {
+    search_up_to(root, virt, query, limit, WALK_LIMIT, stop)
+}
+
+/// `search`, visiting at most `max_visits` entries.
+fn search_up_to(
+    root: &Root,
+    virt: &str,
+    query: &str,
+    limit: usize,
+    max_visits: usize,
+    stop: &AtomicBool,
+) -> ApiResult<SearchReport> {
+    let mut report = SearchReport::default();
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
-        return Ok(Vec::new());
+        return Ok(report);
     }
     let start = open_dir(root, virt)?;
     let mut next = Some((Rc::new(start), normalize_virtual(virt)?));
     let mut todo: Todo = Vec::new();
-    let mut out = Vec::new();
     let mut visited = 0usize;
     let counter = Counter::new();
     loop {
         if stop.load(Ordering::Relaxed) {
-            return Ok(out);
+            report.partial = true;
+            return Ok(report);
         }
         let (dir, vdir) = match next.take() {
             Some(start) => start,
@@ -745,8 +847,9 @@ pub fn search(root: &Root, virt: &str, query: &str, limit: usize, stop: &AtomicB
         let Ok(entries) = dir.entries() else { continue };
         for (name, kind) in entries {
             visited += 1;
-            if visited > WALK_LIMIT || stop.load(Ordering::Relaxed) {
-                return Ok(out);
+            if visited > max_visits || stop.load(Ordering::Relaxed) {
+                report.partial = true;
+                return Ok(report);
             }
             let encoded = encode_name(&name);
             if (in_root && encoded == crate::trash::DIR) || is_temp(&encoded) {
@@ -755,10 +858,11 @@ pub fn search(root: &Root, virt: &str, query: &str, limit: usize, stop: &AtomicB
             let vpath = vjoin(&vdir, &encoded);
             if shown(&encoded).to_lowercase().contains(&needle) {
                 if let Some(e) = entry_for(root, &dir, &name, vpath.clone(), &counter) {
-                    out.push(e);
-                    if out.len() >= limit {
-                        return Ok(out);
+                    if report.entries.len() >= limit {
+                        report.partial = true; // One more than fits.
+                        return Ok(report);
                     }
+                    report.entries.push(e);
                 }
             }
             if kind == FileType::Directory {
@@ -766,7 +870,7 @@ pub fn search(root: &Root, virt: &str, query: &str, limit: usize, stop: &AtomicB
             }
         }
     }
-    Ok(out)
+    Ok(report)
 }
 
 /// Total size of a file or folder tree (symlinks are not followed). Stops
@@ -831,8 +935,9 @@ fn size_up_to(root: &Root, virt: &str, limit: usize, stop: &AtomicBool) -> ApiRe
     Ok(report)
 }
 
-pub fn disk_info(root: &Root) -> Option<DiskInfo> {
-    let s = rustix::fs::fstatvfs(root.dir()).ok()?;
+/// Space on the volume `dir` is on.
+pub fn disk_info(dir: &Dir) -> Option<DiskInfo> {
+    let s = rustix::fs::fstatvfs(dir).ok()?;
     Some(DiskInfo { total: s.f_blocks.saturating_mul(s.f_frsize), available: s.f_bavail.saturating_mul(s.f_frsize) })
 }
 
@@ -865,6 +970,7 @@ pub fn places(root: &Root, root_name: &str, configured: &[Place]) -> Vec<Place> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use narwhal_shared::TransferReq;
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
@@ -880,6 +986,15 @@ mod tests {
         fs::write(path.join("docs/sub/b.txt"), b"world!").unwrap();
         let root = Root::open(&path, crate::trash::DIR).unwrap();
         (tmp, path, root)
+    }
+
+    /// An operation nobody cancels.
+    fn go() -> Task {
+        Task::default()
+    }
+
+    fn transfer(root: &Root, req: &TransferReq) -> ApiResult<OpReport> {
+        Ok(super::transfer(root, &req.paths, &open_dest(root, &req.dest)?, req.op, &go()))
     }
 
     fn os(s: &str) -> &OsStr {
@@ -1003,7 +1118,7 @@ mod tests {
         assert!(path.join("docs/renamed/b.txt").exists());
         assert!(rename(&root, &RenameReq { path: "/docs/renamed".into(), new_name: "a.txt".into() }).is_err());
 
-        let r = delete(&root, &["/docs/renamed".into(), "/".into()]);
+        let r = delete(&root, &["/docs/renamed".into(), "/".into()], &go());
         assert_eq!(r.done, 1);
         assert_eq!(r.errors.len(), 1, "root must not be deletable");
         assert!(!path.join("docs/renamed").exists());
@@ -1012,7 +1127,7 @@ mod tests {
     #[test]
     fn search_finds_nested() {
         let (_t, _path, root) = setup();
-        let hits = search(&root, "/", "B.TXT", 10, &GO).unwrap();
+        let hits = search(&root, "/", "B.TXT", 10, &GO).unwrap().entries;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "/docs/sub/b.txt");
     }
@@ -1107,7 +1222,7 @@ mod tests {
         symlink("a.txt", path.join("docs/ln")).unwrap();
         fs::set_permissions(path.join("docs/a.txt"), fs::Permissions::from_mode(0o640)).unwrap();
         fs::set_permissions(path.join("docs/sub"), fs::Permissions::from_mode(0o555)).unwrap();
-        copy(root.dir(), os("docs"), root.dir(), os("copy")).unwrap();
+        copy(root.dir(), os("docs"), root.dir(), os("copy"), &go()).unwrap();
         assert_eq!(fs::read(path.join("copy/sub/b.txt")).unwrap(), b"world!");
         assert_eq!(fs::read_link(path.join("copy/ln")).unwrap(), Path::new("a.txt"));
         let mode = |p: &str| fs::metadata(path.join(p)).unwrap().permissions().mode() & 0o7777;
@@ -1123,7 +1238,7 @@ mod tests {
         let (_t, path, root) = setup();
         fs::set_permissions(path.join("docs/a.txt"), fs::Permissions::from_mode(0o4755)).unwrap();
         let docs = open_dir(&root, "/docs").unwrap();
-        copy(&docs, os("a.txt"), &docs, os("c.txt")).unwrap();
+        copy(&docs, os("a.txt"), &docs, os("c.txt"), &go()).unwrap();
         assert_eq!(fs::metadata(path.join("docs/c.txt")).unwrap().permissions().mode() & 0o7777, 0o755);
     }
 
@@ -1135,7 +1250,7 @@ mod tests {
             deep.push("d");
         }
         fs::create_dir_all(&deep).unwrap();
-        copy(root.dir(), os("deep"), root.dir(), os("deep2")).unwrap();
+        copy(root.dir(), os("deep"), root.dir(), os("deep2"), &go()).unwrap();
         assert!(path.join("deep2").join(deep.strip_prefix(path.join("deep")).unwrap()).is_dir());
         root.dir().remove(os("deep2")).unwrap();
         assert!(!path.join("deep2").exists());
@@ -1152,13 +1267,13 @@ mod tests {
             0,
         )
         .unwrap();
-        assert!(copy(root.dir(), os("docs"), root.dir(), os("copy")).is_err());
+        assert!(copy(root.dir(), os("docs"), root.dir(), os("copy"), &go()).is_err());
         assert!(!path.join("copy").exists());
         let left: Vec<_> = fs::read_dir(&path).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, ["docs"], "partial copy must be removed");
         // An existing destination is left alone.
         let (docs, sub) = (open_dir(&root, "/docs").unwrap(), open_dir(&root, "/docs/sub").unwrap());
-        assert_eq!(copy(&docs, os("a.txt"), &sub, os("b.txt")).unwrap(), "b (1).txt");
+        assert_eq!(copy(&docs, os("a.txt"), &sub, os("b.txt"), &go()).unwrap(), "b (1).txt");
         assert_eq!(fs::read(path.join("docs/sub/b.txt")).unwrap(), b"world!");
         assert_eq!(fs::read(path.join("docs/sub/b (1).txt")).unwrap(), b"hello");
     }
@@ -1216,8 +1331,8 @@ mod tests {
         docs.set_modified(os("ln"), &old(3_000)).unwrap();
         docs.set_modified(os("sub"), &old(4_000)).unwrap();
         root.dir().set_modified(os("docs"), &old(5_000)).unwrap();
-        copy(root.dir(), os("docs"), root.dir(), os("copy")).unwrap();
-        copy(&docs, os("a.txt"), root.dir(), os("a.txt")).unwrap();
+        copy(root.dir(), os("docs"), root.dir(), os("copy"), &go()).unwrap();
+        copy(&docs, os("a.txt"), root.dir(), os("a.txt"), &go()).unwrap();
         let time = |p: &str| {
             let m = fs::symlink_metadata(path.join(p)).unwrap();
             (std::os::unix::fs::MetadataExt::mtime(&m), std::os::unix::fs::MetadataExt::mtime_nsec(&m))
@@ -1260,14 +1375,14 @@ mod tests {
             assert!(open_file(&root, &renamed).is_ok());
         }
         assert_eq!(fs::read(path.join(raw(b"x\xe8")).join("ok.txt")).unwrap(), b"two");
-        assert_eq!(search(&root, "/", "x\u{FFFD}", 10, &GO).unwrap().len(), 2);
+        assert_eq!(search(&root, "/", "x\u{FFFD}", 10, &GO).unwrap().entries.len(), 2);
         assert!(places(&root, "Root", &[]).iter().any(|p| p.name == "x\u{FFFD}" && open_dir(&root, &p.path).is_ok()));
 
         let e = encode_name(&raw(b"x\xe9"));
         let req = TransferReq { paths: vec![format!("/{e}")], dest: "/docs".into(), op: TransferOp::Copy };
         assert_eq!(transfer(&root, &req).unwrap().done, 1);
         assert_eq!(fs::read(path.join("docs").join(raw(b"x\xe9")).join("ok.txt")).unwrap(), b"one");
-        assert_eq!(delete(&root, &paths).done, 3);
+        assert_eq!(delete(&root, &paths, &go()).done, 3);
         // What stands for bytes can't smuggle in a path.
         assert!(components(&format!("/a/..{}", raw_char(0x80))).is_ok());
         assert!(components("/a/..").is_err());
@@ -1373,13 +1488,13 @@ mod tests {
         let mode = |p: &str, m| fs::set_permissions(path.join(p), Permissions::from_mode(m)).unwrap();
         mode("to", 0o300);
         let to = open_dir(&root, "/to").unwrap();
-        move_across(root.dir(), os("docs"), &to).unwrap();
+        move_across(root.dir(), os("docs"), &to, &go()).unwrap();
         mode("to", 0o755);
         assert!(!path.join("docs").exists());
         assert_eq!(fs::read(path.join("to/docs/a.txt")).unwrap(), b"hello");
         assert_eq!(fs::read(path.join("to/docs/sub/b.txt")).unwrap(), b"world!");
         assert_eq!(fs::read_link(path.join("to/docs/ln")).unwrap(), Path::new("a.txt"));
-        move_across(&open_dir(&root, "/to/docs").unwrap(), os("a.txt"), root.dir()).unwrap();
+        move_across(&open_dir(&root, "/to/docs").unwrap(), os("a.txt"), root.dir(), &go()).unwrap();
         assert!(path.join("a.txt").exists() && !path.join("to/docs/a.txt").exists());
         // The source stays if it can't be copied as a whole.
         let sub = open_dir(&root, "/to/docs/sub").unwrap();
@@ -1387,7 +1502,7 @@ mod tests {
         // Not into "to" itself: only `transfer_one` refuses that, and the copy
         // could go on copying itself until the disk is full.
         fs::create_dir(path.join("other")).unwrap();
-        assert!(move_across(root.dir(), os("to"), &open_dir(&root, "/other").unwrap()).is_err());
+        assert!(move_across(root.dir(), os("to"), &open_dir(&root, "/other").unwrap(), &go()).is_err());
         assert!(path.join("to/docs/sub/b.txt").exists());
         assert_eq!(fs::read_dir(path.join("other")).unwrap().count(), 0);
     }
@@ -1396,8 +1511,83 @@ mod tests {
     fn walks_stop_when_told_to() {
         let (_t, _path, root) = setup();
         let stop = AtomicBool::new(true);
-        assert!(search(&root, "/", "txt", 10, &stop).unwrap().is_empty());
+        let s = search(&root, "/", "txt", 10, &stop).unwrap();
+        assert!(s.partial && s.entries.is_empty(), "{s:?}");
         let s = size_of(&root, "/", &stop).unwrap();
         assert!(s.partial && s.bytes == 0, "{s:?}");
+    }
+
+    #[test]
+    fn long_names_are_shortened_to_make_room() {
+        let (_t, path, root) = setup();
+        let docs = open_dir(&root, "/docs").unwrap();
+        let second = |name: &str| name_candidates(os(name)).nth(1).unwrap().into_string().unwrap();
+        let long = format!("{}.txt", "n".repeat(251));
+        assert_eq!(second(&long), format!("{} (1).txt", "n".repeat(247)));
+        assert_eq!(second(&"n".repeat(255)), format!("{} (1)", "n".repeat(251)));
+        // Characters stay whole, however they fall.
+        for start in ["", "a", "ab", "abc"] {
+            let got = second(&format!("{start}{}.txt", "🐋".repeat(62)));
+            assert!(got.len() <= NAME_MAX && got.len() > NAME_MAX - 4, "{got}");
+            assert!(got.ends_with("🐋 (1).txt"), "{got}");
+        }
+        // No room for a stem before this "extension".
+        assert_eq!(second(&format!("a.{}", "x".repeat(253))), format!("a.{} (1)", "x".repeat(249)));
+        let raw = OsString::from_vec(vec![0x80; 255]);
+        assert_eq!(name_candidates(&raw).nth(1).unwrap().len(), 255);
+
+        // Uploads, copies and what is restored get their names this way.
+        fs::write(path.join("docs").join(&long), b"x").unwrap();
+        assert_eq!(copy(&docs, os(&long), &docs, os(&long), &go()).unwrap(), os(&second(&long)));
+        assert!(path.join("docs").join(second(&long)).exists());
+    }
+
+    #[test]
+    fn names_of_unfinished_uploads_are_reserved() {
+        let (_t, path, root) = setup();
+        let temp = ".narwhal-upload-12-3.part";
+        assert!(sanitize_name(temp).is_err() && split_upload_path(&format!("a/{temp}")).is_err());
+        assert!(rename(&root, &RenameReq { path: "/docs/a.txt".into(), new_name: temp.into() }).is_err());
+        fs::write(path.join(temp), b"x").unwrap();
+        let req = TransferReq { paths: vec![format!("/{temp}")], dest: "/docs".into(), op: TransferOp::Move };
+        assert_eq!(transfer(&root, &req).unwrap().errors.len(), 1);
+        // Others that only look like it are ordinary files.
+        for name in [".narwhal-upload-mine.part", ".narwhal-upload-1-x.part", ".narwhal-upload--.part"] {
+            assert!(sanitize_name(name).is_ok() && !is_temp(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn searches_say_when_they_are_partial() {
+        let (_t, _path, root) = setup();
+        let find = |limit, visits| {
+            let r = search_up_to(&root, "/", "txt", limit, visits, &GO).unwrap();
+            (r.entries.len(), r.partial)
+        };
+        assert_eq!(find(10, 100), (2, false));
+        assert_eq!(find(2, 100), (2, false), "exactly as many as fit");
+        assert_eq!(find(1, 100), (1, true));
+        assert_eq!(find(10, 1), (0, true));
+    }
+
+    #[test]
+    fn cancelled_operations_stop_and_clean_up() {
+        let (_t, path, root) = setup();
+        fs::create_dir(path.join("to")).unwrap();
+        let (docs, to) = (open_dir(&root, "/docs").unwrap(), open_dir(&root, "/to").unwrap());
+        let stopped = go();
+        stopped.stop();
+        // Halfway: the temp entry is there already.
+        assert!(copy(root.dir(), os("docs"), &to, os("docs"), &stopped).is_err());
+        assert!(copy(&docs, os("a.txt"), &to, os("a.txt"), &stopped).is_err());
+        assert!(move_across(root.dir(), os("docs"), &to, &stopped).is_err());
+        assert_eq!(fs::read_dir(path.join("to")).unwrap().count(), 0);
+        assert!(remove(root.dir(), os("docs"), &stopped).is_err());
+
+        let paths = ["/docs/a.txt".to_string(), "/docs/sub".to_string()];
+        for r in [super::transfer(&root, &paths, &to, TransferOp::Move, &stopped), delete(&root, &paths, &stopped)] {
+            assert_eq!(r, OpReport { cancelled: true, ..Default::default() });
+        }
+        assert_eq!(fs::read(path.join("docs/sub/b.txt")).unwrap(), b"world!");
     }
 }

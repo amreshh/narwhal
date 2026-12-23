@@ -10,7 +10,9 @@ spec:
   # With a ReadWriteMany volume (NFS, CephFS, EFS…) you can scale out and
   # switch the strategy to RollingUpdate. The volume needs hard links (those
   # have them; SMB often doesn't): they keep two uploads of the same name on
-  # different replicas from replacing each other.
+  # different replicas from replacing each other. Also turn on sticky sessions
+  # in your ingress controller: only the replica that runs a copy, move or
+  # deletion knows how far it is.
   replicas: 1
   strategy:
     type: Recreate
@@ -37,6 +39,7 @@ spec:
           # An example: :latest is the newest dev build, pulled whenever the pod
           # starts. For a deployment you rely on, pin a release (or its digest),
           # so that you choose when it's upgraded and can undo a rollout.
+          # The published images are for amd64 nodes only.
           # kustomization.yaml sets where the image comes from.
           image: narwhal:latest
           imagePullPolicy: Always
@@ -60,8 +63,13 @@ spec:
               value: ""
             # Host names to answer to (your ingress host), e.g. "files.example.com".
             # Requests for any other host get 403, which blocks DNS rebinding.
-            # Empty = any host.
+            # Add localhost for kubectl port-forward. Empty = any host.
             - name: NARWHAL_ALLOWED_HOSTS
+              value: ""
+            # The header in which your login proxy names the user, e.g.
+            # "X-Forwarded-User", to have the log say who changed what. Only if
+            # the proxy always sets or removes it. Empty = not logged.
+            - name: NARWHAL_USER_HEADER
               value: ""
             - name: RUST_LOG
               value: info,tower_http=info

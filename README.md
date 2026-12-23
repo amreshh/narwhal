@@ -60,7 +60,7 @@
   - drag items onto any folder in any column; right-click works in every column
 - **Split view** (F3) with independent history per pane; drag between panes to move, hold Ctrl to copy.
 - **Selection** like a desktop: click, Ctrl+click, Shift+click, arrow keys, Ctrl+A.
-- **Filter bar** (Ctrl+I) and **recursive name search** (Ctrl+F).
+- **Filter bar** (Ctrl+I) and **recursive name search** (Ctrl+F), which says so when it couldn't show everything.
 - Hidden files toggle, natural sorting (`file2` before `file10`), light/dark theme from the OS,
   view preferences remembered per browser, current folder kept in the URL (`#/Photos/2025`).
 - Mouse back/forward buttons work; F1 lists every shortcut.
@@ -80,6 +80,9 @@
 
 - **File operations**: new folder/file, inline rename (F2), cut/copy/paste, delete,
   upload (button or drag files and folders from your desktop), download, open in a new tab.
+- **Long copies, moves and deletions** run on the server in the background: a row above the status
+  bar shows how far they are and can cancel them. They go on when the page is closed or a proxy times
+  out, and a reloaded page shows them again.
 - **Reliable uploads**: every file is checked against a SHA-256 checksum on the server and only
   appears once it has arrived intact; interrupted, stalled or damaged files are retried automatically
   (also after the network drops for a while). Several files go up in parallel (adjustable), and
@@ -96,18 +99,22 @@
 
 ## Try it on your machine
 
-Each release is published as `ghcr.io/amreshh/narwhal:<version>`; `:0.1` is the newest 0.1.x.
+Each release is published as `ghcr.io/amreshh/narwhal:<version>`; `:0.2` is the newest 0.2.x.
+**The published images are for amd64 (x86-64) only**; for ARM, build the image yourself (below).
 To browse your Downloads folder at http://localhost:8080:
 
 ```sh
 # Docker: run as your own user so the mounted folder is writable.
-# 127.0.0.1 keeps it off your network: there is no login.
+# 127.0.0.1 keeps it off your network: there is no login. NARWHAL_ALLOWED_HOSTS
+# keeps websites you visit from reaching it through your browser.
 docker run --rm -p 127.0.0.1:8080:8080 --user "$(id -u):$(id -g)" \
-  -v "$HOME/Downloads:/data" ghcr.io/amreshh/narwhal:0.1
+  -e NARWHAL_ALLOWED_HOSTS=localhost,127.0.0.1 \
+  -v "$HOME/Downloads:/data" ghcr.io/amreshh/narwhal:0.2
 
 # Rootless Podman: map your user to the image's UID 65532 instead
 podman run --rm -p 127.0.0.1:8080:8080 --userns=keep-id:uid=65532,gid=65532 \
-  -v "$HOME/Downloads:/data" ghcr.io/amreshh/narwhal:0.1
+  -e NARWHAL_ALLOWED_HOSTS=localhost,127.0.0.1 \
+  -v "$HOME/Downloads:/data" ghcr.io/amreshh/narwhal:0.2
 ```
 
 The server listens on port **8080** inside the container, so the right-hand side
@@ -122,11 +129,14 @@ docker build -t narwhal --build-arg NARWHAL_COMMIT="$(git rev-parse HEAD)" .
 ```
 
 The build stage needs network access to crates.io and GitHub (Trunk downloads
-`wasm-bindgen` and `wasm-opt` on first use). Multi-arch works with
+`wasm-bindgen` and `wasm-opt` on first use). Your own build can be for ARM too:
 `docker buildx build --platform linux/amd64,linux/arm64`. `:latest` is the
 `dev` branch's newest build, to try out what's coming.
 
 ## Run it in Kubernetes
+
+The published images run on amd64 nodes only. In a cluster that also has ARM nodes, add
+`nodeSelector: { kubernetes.io/arch: amd64 }` to the pod, or run your own multi-arch build.
 
 1. The manifests are an example and run `:latest`, the newest `dev` build. For a
    deployment you rely on, pin a [release](https://github.com/amreshh/narwhal/releases)
@@ -163,7 +173,8 @@ With a ReadWriteOnce volume keep `replicas: 1` (strategy `Recreate`).
 | `NARWHAL_UPLOAD_PARALLEL` | `3` | Default number of files the app uploads at once (1–16). Users can change it for their browser in the menu or the upload panel. |
 | `NARWHAL_MAX_UPLOAD_MB` | `0` | Largest file that can be uploaded; `0` = unlimited. |
 | `NARWHAL_STATIC_DIR` | `./static` | Built frontend (`/app/static` in the image). |
-| `NARWHAL_ALLOWED_HOSTS` | *(empty)* | Comma-separated host names the server answers to, e.g. `files.example.com,localhost`. Other hosts get 403 (blocks DNS rebinding). Empty = any. `/healthz` is always allowed. |
+| `NARWHAL_ALLOWED_HOSTS` | *(empty)* | Comma-separated host names the server answers to, e.g. `files.example.com,localhost`. Other hosts get 403 (blocks DNS rebinding). Empty = any, with a warning at startup. `/healthz` is always allowed. |
+| `NARWHAL_USER_HEADER` | *(empty)* | Request header in which your login proxy names the user, e.g. `X-Forwarded-User`, for the [activity log](#security). Set it only if the proxy always sets or removes that header: otherwise anyone can write any name there. |
 | `NARWHAL_BIND` | `[::]:8080` | Listen address. The default accepts IPv4 and IPv6 (falls back to IPv4 if IPv6 is disabled); `0.0.0.0:8080` forces IPv4 only. |
 | `RUST_LOG` | `info,tower_http=info` | Log filter. |
 
@@ -181,8 +192,10 @@ shows both; a build without them is a development build.
   or a proxy such as oauth2-proxy. `NARWHAL_READ_ONLY=true` stops changes, not reading.
 - Write requests from other sites are refused (checked with the browser's
   `Sec-Fetch-Site` / `Origin` headers), so a malicious page cannot upload or
-  delete with your login. Set `NARWHAL_ALLOWED_HOSTS` to your hostname to also
-  refuse DNS-rebinding requests. Pages are sent with `X-Frame-Options: DENY`.
+  delete with your login.
+- **Set `NARWHAL_ALLOWED_HOSTS`** to the host names you use, also on your own machine.
+  Without it, a malicious website can point its own domain at the server's address (DNS
+  rebinding) and then read and delete files through your browser. Pages are sent with `X-Frame-Options: DENY`.
 - All paths are resolved against the root; `..` is rejected and symlinks that
   point outside the root are refused. Folders are opened one name at a time and
   every operation works on the opened folder, so swapping a folder for a symlink
@@ -201,6 +214,13 @@ shows both; a build without them is a development build.
   a restart, never looks like a finished one. Leftovers are removed after a day.
 - Uploads are on disk before the server confirms them. So is the copy when something
   moves to another volume, before the original is deleted.
+- What moves to the Trash has its record (where it was, and when it was deleted) on disk
+  first. If a record gets damaged anyway, the item is listed under its id and is restored to
+  the root. A folder that was only partly deleted for good (cancelled, or cut off by a
+  restart) is marked as such and can't be restored, only deleted.
+- **Activity log**: every change (uploads, new files and folders, renames, copies, moves,
+  deletions, restores) is a line in the server's log with the target `activity`, with the user if
+  `NARWHAL_USER_HEADER` is set. `RUST_LOG=info,activity=off` turns it off.
 - The Trash is only reachable through its own API, also when a symlink in a folder
   leads back to the root.
 
@@ -212,21 +232,31 @@ the bytes 80–FF): send paths back as you got them. `name` is only for display.
 
 | Method | Path | Body / query |
 |---|---|---|
-| GET | `/api/info` | volume name, read-only flag, disk usage, places |
+| GET | `/api/info` | volume name, read-only flag, disk usage, places, upload limit |
 | GET | `/api/list?path=` | folder listing |
-| GET | `/api/search?path=&q=` | recursive name search (max 500 results) |
+| GET | `/api/search?path=&q=` | recursive name search: `{ "entries": [...], "partial": … }`; `partial` if there may be more (over 500 results, or over 500,000 entries to look at) |
 | GET | `/api/size?path=` | recursive size; `partial` if there are too many entries (over 500,000) to count all |
 | GET | `/api/download?path=[&inline=true]` | file download (supports Range) |
-| PUT | `/api/upload?path=&rel=&size=&sha256=[&retry=true]` | one file as the raw body; `rel` may include folders (created as needed); kept only if size and SHA-256 match |
+| PUT | `/api/upload?path=&rel=&size=&sha256=[&retry=true]` | one file as the raw body; `rel` may include folders (created as needed); kept only if size and SHA-256 match. 413 if it's over the limit, 507 if it doesn't fit on the disk |
+| GET | `/api/upload/check?path=&rel=&size=[&sha256=]` | whether an upload could work: 413 or 507 if not. With `sha256`, answers with the file's path if it is there already, else `null` |
 | POST | `/api/mkdir`, `/api/touch` | `{ "path": parent, "name": … }` |
 | POST | `/api/rename` | `{ "path": …, "new_name": … }` |
-| POST | `/api/transfer` | `{ "paths": [...], "dest": folder, "op": "copy" \| "move" }` |
-| POST | `/api/delete` | `{ "paths": [...] }` — deletes permanently |
-| GET | `/api/trash` | items in the Trash (id, original path, deletion time) |
-| POST | `/api/trash` | `{ "paths": [...] }` — move to the Trash |
-| POST | `/api/trash/restore`, `/api/trash/purge` | `{ "ids": [...] }` — put back / delete for good |
-| POST | `/api/trash/empty` | empty the Trash |
+| POST | `/api/transfer` | `{ "paths": [...], "dest": folder, "op": "copy" \| "move" }` — a job |
+| POST | `/api/delete` | `{ "paths": [...] }` — deletes permanently; a job |
+| GET | `/api/trash` | items in the Trash (id, original path, deletion time, `partial` if only a part is left) |
+| POST | `/api/trash` | `{ "paths": [...] }` — move to the Trash; a job, whose report's `ids` are the Trash ids |
+| POST | `/api/trash/restore` | `{ "ids": [...] }` — put back; a job, whose report's `ids` are the restored paths |
+| POST | `/api/trash/purge` | `{ "ids": [...] }` — delete for good; a job |
+| POST | `/api/trash/empty` | empty the Trash; a job |
+| GET | `/api/jobs/{id}` | how far a job is |
+| POST | `/api/jobs/{id}/cancel` | cancel a job |
 | GET | `/healthz` | liveness/readiness |
+
+Requests marked "a job" answer within about a second with the job's state: its `id`, how
+much is done (`items_done` of `items`, `entries`, `bytes`), and its `report` (`done`, `errors`,
+`ids`, `cancelled`), which is `null` until it has ended. Ask `/api/jobs/{id}` until then. Outcomes are kept for 10 minutes. Jobs live in the server's
+memory: a restart cancels them, and with several replicas a client has to stay with one
+(sticky sessions).
 
 ## How it works
 
