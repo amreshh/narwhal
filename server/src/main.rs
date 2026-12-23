@@ -704,8 +704,14 @@ async fn upload(State(cfg): State<AppState>, Query(q): Query<UploadQuery>, body:
     let base = q.path.clone();
     let dir = Arc::new(blocking(move || fsops::make_dirs(&cfg.root, &base, &subdirs)).await?);
     let d = dir.clone();
-    let (file, tmp) = blocking(move || fsops::create_temp(&d).map_err(ApiError::from)).await?;
-    let mut guard = TempGuard { dir: dir.clone(), name: Some(tmp.clone()) };
+    // The guard is made along with the file: if the client goes away before
+    // this returns, dropping the result deletes the file.
+    let (file, tmp, mut guard) = blocking(move || {
+        let (file, tmp) = fsops::create_temp(&d)?;
+        let guard = TempGuard { dir: d, name: Some(tmp.clone()) };
+        Ok((file, tmp, guard))
+    })
+    .await?;
 
     // A damaged or cut-off upload is worth retrying, so it gets 422.
     let damaged = |m: &str| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, m);
@@ -1014,15 +1020,29 @@ mod tests {
     #[tokio::test]
     async fn an_upload_whose_client_went_away_leaves_nothing_behind() {
         let s = Server::new();
-        let body = stream::iter([Ok::<_, std::io::Error>(Bytes::from("da"))]).chain(stream::pending());
-        let upload = tokio::spawn(s.put("new.txt", b"data", Body::from_stream(body)));
-        while s.docs().len() == 1 {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        // At once, also before the request learns that its temp file exists,
+        // and a moment later, when data is arriving.
+        for wait in [0, 0, 0, 0, 0, 0, 0, 0, 1, 5] {
+            let body = stream::iter([Ok::<_, std::io::Error>(Bytes::from("da"))]).chain(stream::pending());
+            let upload = tokio::spawn(s.put("new.txt", b"data", Body::from_stream(body)));
+            while s.docs().len() == 1 {
+                tokio::task::yield_now().await;
+            }
+            if wait > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            }
+            // The server drops the request when the connection closes.
+            upload.abort();
+            assert!(upload.await.is_err_and(|e| e.is_cancelled()));
+            // The file system's threads may still be finishing.
+            let gone = async {
+                while s.docs() != ["a.txt"] {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            };
+            let gone = tokio::time::timeout(std::time::Duration::from_secs(5), gone).await;
+            assert!(gone.is_ok(), "left behind after {wait} ms: {:?}", s.docs());
         }
-        // The server drops the request when the connection closes.
-        upload.abort();
-        assert!(upload.await.is_err_and(|e| e.is_cancelled()));
-        assert_eq!(s.docs(), ["a.txt"]);
     }
 
     #[tokio::test]
