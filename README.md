@@ -135,13 +135,12 @@ The build stage needs network access to crates.io and GitHub (Trunk downloads
    the network yet. To try it on your machine at http://localhost:8080:
    `kubectl -n narwhal port-forward service/narwhal 8080:80`
 3. To reach it from outside the cluster, follow the steps in
-   `deploy/ingress.yaml`: set your hostname, create a password, and uncomment
-   the file in `deploy/kustomization.yaml`. The example is for Traefik; see
-   [Security](#security) for others.
+   `deploy/ingress.yaml`, which works with any ingress controller. **It has no
+   login: put one in front of it** (see [Security](#security)).
 
 `deploy/networkpolicy.yaml` lets only pods in the ingress controller's namespace
-connect (`traefik`; change it if yours is another), so that others in the cluster
-can't go around its login. It needs a network plugin that enforces network policies.
+connect (set yours there), so that others in the cluster can't go around a login
+in front of it. It needs a network plugin that enforces network policies.
 
 To browse an existing volume instead of creating a new one, remove `pvc.yaml`
 from the kustomization and set `claimName` in `deployment.yaml`.
@@ -177,9 +176,8 @@ shows both; a build without them is a development build.
 ## Security
 
 - **There is no built-in login.** Anyone who can reach the Service can read and
-  modify the volume. Put it behind your ingress's authentication: the example in
-  `deploy/ingress.yaml` asks for a password, and can use single sign-on instead
-  (oauth2-proxy, Authelia…). `NARWHAL_READ_ONLY=true` stops changes, not reading.
+  modify the volume. Put a login in front of it: your ingress controller's own,
+  or a proxy such as oauth2-proxy. `NARWHAL_READ_ONLY=true` stops changes, not reading.
 - Write requests from other sites are refused (checked with the browser's
   `Sec-Fetch-Site` / `Origin` headers), so a malicious page cannot upload or
   delete with your login. Set `NARWHAL_ALLOWED_HOSTS` to your hostname to also
@@ -366,6 +364,8 @@ keeps both up to date.
 
 ## Not done yet
 
+- **A ready-made login for Kubernetes**: manifests that put a proxy such as oauth2-proxy
+  between the ingress and Narwhal, so that it works the same with any ingress controller.
 - **Server-side thumbnails**: thumbnails are the original images (lazy-loaded, ≤25 MB each),
   not resized on the server.
 - **Downloading a folder** as an archive.

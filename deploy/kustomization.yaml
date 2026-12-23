@@ -9,7 +9,7 @@ resources:
   - service.yaml
   - networkpolicy.yaml
   # Narwhal has no login of its own, so it isn't reachable from outside the
-  # cluster until you add this. Set your host name and a password first: see
+  # cluster until you add this. Put a login in front of it first: see
   # ingress.yaml. Without it:
   #   kubectl -n narwhal port-forward service/narwhal 8080:80
   # - ingress.yaml
