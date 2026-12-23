@@ -21,7 +21,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Hard cap on entries visited by a recursive search or size walk.
@@ -100,11 +100,16 @@ pub fn open_dir(root: &Root, virt: &str) -> ApiResult<Dir> {
 
 /// The folder that holds `virt`, and its name there: for working on the
 /// entry itself, which is never followed if it is a symlink. None for the
-/// root.
+/// root. The Trash is refused here too: a symlink on the way can lead back to
+/// the root, where `names` doesn't see it.
 pub fn locate(root: &Root, virt: &str) -> ApiResult<Option<(Dir, OsString)>> {
     let mut names = names(virt)?;
     let Some(name) = names.pop() else { return Ok(None) };
-    Ok(Some((root.open_dir(&names)?, name)))
+    let dir = root.open_dir(&names)?;
+    if root.hides(&dir, &name) {
+        return Err(ApiError::not_found("No such file or folder"));
+    }
+    Ok(Some((dir, name)))
 }
 
 /// The file `virt` leads to, opened only to name it, with its metadata.
@@ -169,8 +174,14 @@ pub fn make_dirs(root: &Root, vbase: &str, dirs: &[OsString]) -> ApiResult<Dir> 
     for d in dirs {
         names.push(d.clone());
         let name = d.as_os_str();
+        if root.hides(&dir, name) {
+            return Err(ApiError::not_found("No such file or folder"));
+        }
         dir = match dir.mkdir(name, 0o777) {
-            Ok(()) => dir.open_dir(name)?,
+            Ok(()) => {
+                dir.sync()?;
+                dir.open_dir(name)?
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match dir.open_dir(name) {
                 Ok(sub) => sub,
                 // A symlink (followed, inside the root only) or a file.
@@ -428,8 +439,9 @@ pub fn rename(root: &Root, req: &RenameReq) -> ApiResult<String> {
     let exists = || ApiError::conflict(format!("\"{name}\" already exists"));
     match dir.lstat(new) {
         // Same file under another spelling: a case-only rename on a
-        // case-insensitive filesystem.
-        Ok(t) if t.same_file(&src_meta) => dir.rename(&old, &dir, new)?,
+        // case-insensitive filesystem. Not two hard links to one file, which
+        // `rename` would leave as they are.
+        Ok(t) if t.same_file(&src_meta) && !both_listed(&dir, &old, new)? => dir.rename(&old, &dir, new)?,
         Ok(_) => return Err(exists()),
         Err(_) => dir.rename_noreplace(&old, &dir, new).map_err(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists {
@@ -441,6 +453,13 @@ pub fn rename(root: &Root, req: &RenameReq) -> ApiResult<String> {
     }
     let vparent = narwhal_shared::vparent(&normalize_virtual(&req.path)?);
     Ok(vjoin(&vparent, &encode_name(new)))
+}
+
+/// Whether the folder has an entry for each of the two names.
+fn both_listed(dir: &Dir, a: &OsStr, b: &OsStr) -> io::Result<bool> {
+    let entries = dir.entries()?;
+    let listed = |name: &OsStr| entries.iter().any(|(n, _)| n == name);
+    Ok(listed(a) && listed(b))
 }
 
 pub fn delete(root: &Root, paths: &[String]) -> OpReport {
@@ -466,15 +485,28 @@ pub fn delete(root: &Root, paths: &[String]) -> OpReport {
 /// complete, so a copy that fails, or is cut off with the server, never
 /// looks like a finished one.
 pub fn copy(from: &Dir, name: &OsStr, to: &Dir, to_name: &OsStr) -> io::Result<OsString> {
+    copy_as(from, name, to, to_name, OnDisk::Later)
+}
+
+/// When a copy has to be on disk.
+#[derive(Clone, Copy, PartialEq)]
+enum OnDisk {
+    /// Whenever the system gets to it: the source is still there.
+    Later,
+    /// Before `copy_as` returns, as the source is deleted next.
+    Now,
+}
+
+fn copy_as(from: &Dir, name: &OsStr, to: &Dir, to_name: &OsStr, sync: OnDisk) -> io::Result<OsString> {
     let meta = from.lstat(name)?;
     let (filled, tmp) = match meta.kind {
         // New folders stay private until they get the source's mode.
         FileType::Directory => {
             let ((), tmp) = new_temp(|tmp| to.mkdir(tmp, 0o700))?;
-            (copy_tree(from.open_dir(name), &meta, to, &tmp), tmp)
+            (copy_tree(from.open_dir(name), &meta, to, &tmp, sync), tmp)
         }
         _ => {
-            let (filled, tmp) = new_temp(|tmp| match copy_entry(from, name, &meta, to, tmp) {
+            let (filled, tmp) = new_temp(|tmp| match copy_entry(from, name, &meta, to, tmp, sync) {
                 // Not created: try another name, or give up.
                 Err(CopyError::Create(e)) => Err(e),
                 Err(CopyError::Fill(e)) => Ok(Err(e)),
@@ -490,6 +522,9 @@ pub fn copy(from: &Dir, name: &OsStr, to: &Dir, to_name: &OsStr) -> io::Result<O
         Err(_) => {
             let _ = to.remove(&tmp);
         }
+    }
+    if sync == OnDisk::Now && res.is_ok() {
+        to.sync()?; // The new name.
     }
     res
 }
@@ -516,7 +551,7 @@ impl From<CopyError> for io::Error {
 }
 
 /// Copy one entry that is not a folder to `to_name`, which must not exist.
-fn copy_entry(from: &Dir, name: &OsStr, meta: &Meta, to: &Dir, to_name: &OsStr) -> Result<(), CopyError> {
+fn copy_entry(from: &Dir, name: &OsStr, meta: &Meta, to: &Dir, to_name: &OsStr, sync: OnDisk) -> Result<(), CopyError> {
     use CopyError::{Create, Fill};
     match meta.kind {
         FileType::Symlink => {
@@ -528,7 +563,11 @@ fn copy_entry(from: &Dir, name: &OsStr, meta: &Meta, to: &Dir, to_name: &OsStr) 
             let mut dst = to.create_file(to_name, 0o600).map_err(Create)?;
             io::copy(&mut src, &mut dst).map_err(Fill)?;
             // The source's permissions, but never setuid/setgid on a copy.
-            dst.set_permissions(Permissions::from_mode(meta.mode & 0o777)).map_err(Fill)
+            dst.set_permissions(Permissions::from_mode(meta.mode & 0o777)).map_err(Fill)?;
+            match sync {
+                OnDisk::Now => dst.sync_all().map_err(Fill),
+                OnDisk::Later => Ok(()),
+            }
         }
         // FIFOs, sockets and devices: opening a FIFO would block forever.
         _ => Err(Create(io::Error::new(
@@ -547,7 +586,7 @@ fn fillable(mode: u32) -> bool {
 /// Fill the new folder `tmp` in `to` with a copy of what is in `src`, whose
 /// metadata is `meta`. Depth first and without recursion, keeping one source
 /// and one target folder per level open.
-fn copy_tree(src: io::Result<Dir>, meta: &Meta, to: &Dir, tmp: &OsStr) -> io::Result<()> {
+fn copy_tree(src: io::Result<Dir>, meta: &Meta, to: &Dir, tmp: &OsStr, sync: OnDisk) -> io::Result<()> {
     struct Level {
         src: Dir,
         dst: Dir,
@@ -578,6 +617,10 @@ fn copy_tree(src: io::Result<Dir>, meta: &Meta, to: &Dir, tmp: &OsStr) -> io::Re
             if let (Some(parent), Some(name)) = (levels.last(), done.path.last()) {
                 keep_modified(&parent.dst, name, &done.meta);
             }
+            // Before its mode is set, which may not allow it any more.
+            if sync == OnDisk::Now {
+                done.dst.sync()?;
+            }
             if fillable(done.meta.mode) {
                 done.dst.set_mode(done.meta.mode)?;
             } else {
@@ -591,7 +634,7 @@ fn copy_tree(src: io::Result<Dir>, meta: &Meta, to: &Dir, tmp: &OsStr) -> io::Re
             Err(e) => return Err(e),
         };
         if !m.is_dir() {
-            copy_entry(&top.src, &child, &m, &top.dst, &child)?;
+            copy_entry(&top.src, &child, &m, &top.dst, &child, sync)?;
             keep_modified(&top.dst, &child, &m);
             continue;
         }
@@ -610,6 +653,14 @@ fn copy_tree(src: io::Result<Dir>, meta: &Meta, to: &Dir, tmp: &OsStr) -> io::Re
         dir.set_mode(mode)?;
     }
     Ok(())
+}
+
+/// Move `name` to another filesystem (e.g. a second volume): copy, then
+/// delete. The copy is on disk before the source goes, so a power cut can't
+/// take both.
+fn move_across(from: &Dir, name: &OsStr, to: &Dir) -> io::Result<()> {
+    copy_as(from, name, to, name, OnDisk::Now)?;
+    from.remove(name)
 }
 
 fn transfer_one(root: &Root, vp: &str, dest: &Dir, op: TransferOp) -> ApiResult<()> {
@@ -636,11 +687,7 @@ fn transfer_one(root: &Root, vp: &str, dest: &Dir, op: TransferOp) -> ApiResult<
         }
         TransferOp::Move => match rename_unique(&src_dir, &name, dest, &name) {
             Ok(_) => {}
-            // Different filesystems (e.g. two volumes): copy then delete.
-            Err(e) if confined::errno(&e) == Some(Errno::XDEV) => {
-                copy(&src_dir, &name, dest, &name)?;
-                src_dir.remove(&name)?;
-            }
+            Err(e) if confined::errno(&e) == Some(Errno::XDEV) => move_across(&src_dir, &name, dest)?,
             Err(e) => return Err(e.into()),
         },
     }
@@ -667,8 +714,9 @@ pub fn transfer(root: &Root, req: &TransferReq) -> ApiResult<OpReport> {
 type Todo = Vec<(Rc<Dir>, OsString, String)>;
 
 /// Case-insensitive recursive name search below `virt`. Does not follow
-/// symlinked folders (avoids loops).
-pub fn search(root: &Root, virt: &str, query: &str, limit: usize) -> ApiResult<Vec<Entry>> {
+/// symlinked folders (avoids loops). Stops early, with what it has, once
+/// `stop` is set.
+pub fn search(root: &Root, virt: &str, query: &str, limit: usize, stop: &AtomicBool) -> ApiResult<Vec<Entry>> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Ok(Vec::new());
@@ -680,6 +728,9 @@ pub fn search(root: &Root, virt: &str, query: &str, limit: usize) -> ApiResult<V
     let mut visited = 0usize;
     let counter = Counter::new();
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(out);
+        }
         let (dir, vdir) = match next.take() {
             Some(start) => start,
             None => match todo.pop() {
@@ -694,7 +745,7 @@ pub fn search(root: &Root, virt: &str, query: &str, limit: usize) -> ApiResult<V
         let Ok(entries) = dir.entries() else { continue };
         for (name, kind) in entries {
             visited += 1;
-            if visited > WALK_LIMIT {
+            if visited > WALK_LIMIT || stop.load(Ordering::Relaxed) {
                 return Ok(out);
             }
             let encoded = encode_name(&name);
@@ -718,13 +769,14 @@ pub fn search(root: &Root, virt: &str, query: &str, limit: usize) -> ApiResult<V
     Ok(out)
 }
 
-/// Total size of a file or folder tree (symlinks are not followed).
-pub fn size_of(root: &Root, virt: &str) -> ApiResult<SizeReport> {
-    size_up_to(root, virt, WALK_LIMIT)
+/// Total size of a file or folder tree (symlinks are not followed). Stops
+/// early, with a partial report, once `stop` is set.
+pub fn size_of(root: &Root, virt: &str, stop: &AtomicBool) -> ApiResult<SizeReport> {
+    size_up_to(root, virt, WALK_LIMIT, stop)
 }
 
 /// `size_of`, visiting at most `limit` entries.
-fn size_up_to(root: &Root, virt: &str, limit: usize) -> ApiResult<SizeReport> {
+fn size_up_to(root: &Root, virt: &str, limit: usize, stop: &AtomicBool) -> ApiResult<SizeReport> {
     let mut report = SizeReport::default();
     let start = match locate(root, virt)? {
         None => root.dir().try_clone()?,
@@ -742,6 +794,10 @@ fn size_up_to(root: &Root, virt: &str, limit: usize) -> ApiResult<SizeReport> {
     let mut todo: Vec<(Rc<Dir>, OsString)> = Vec::new();
     let mut visited = 0usize;
     loop {
+        if stop.load(Ordering::Relaxed) {
+            report.partial = true;
+            return Ok(report);
+        }
         let dir = match next.take() {
             Some(start) => start,
             None => match todo.pop() {
@@ -756,7 +812,7 @@ fn size_up_to(root: &Root, virt: &str, limit: usize) -> ApiResult<SizeReport> {
         let Ok(entries) = dir.entries() else { continue };
         for (name, kind) in entries {
             visited += 1;
-            if visited > limit {
+            if visited > limit || stop.load(Ordering::Relaxed) {
                 report.partial = true;
                 return Ok(report);
             }
@@ -812,6 +868,9 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
+
+    /// A walk nobody stops.
+    static GO: AtomicBool = AtomicBool::new(false);
 
     fn setup() -> (tempfile::TempDir, PathBuf, Root) {
         let tmp = tempfile::tempdir().unwrap();
@@ -913,13 +972,13 @@ mod tests {
         let l = list_dir(&root, "/docs", true).unwrap();
         assert_eq!(l.path, "/docs");
         assert_eq!(l.entries.len(), 2);
-        let s = size_of(&root, "/docs").unwrap();
+        let s = size_of(&root, "/docs", &GO).unwrap();
         assert_eq!(s.bytes, 11);
         assert_eq!(s.files, 2);
         assert_eq!(s.dirs, 1);
-        let s = size_of(&root, "/").unwrap();
+        let s = size_of(&root, "/", &GO).unwrap();
         assert_eq!((s.bytes, s.files, s.dirs), (11, 2, 2));
-        assert_eq!(size_of(&root, "/docs/a.txt").unwrap().bytes, 5);
+        assert_eq!(size_of(&root, "/docs/a.txt", &GO).unwrap().bytes, 5);
     }
 
     #[test]
@@ -953,7 +1012,7 @@ mod tests {
     #[test]
     fn search_finds_nested() {
         let (_t, _path, root) = setup();
-        let hits = search(&root, "/", "B.TXT", 10).unwrap();
+        let hits = search(&root, "/", "B.TXT", 10, &GO).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "/docs/sub/b.txt");
     }
@@ -1201,7 +1260,7 @@ mod tests {
             assert!(open_file(&root, &renamed).is_ok());
         }
         assert_eq!(fs::read(path.join(raw(b"x\xe8")).join("ok.txt")).unwrap(), b"two");
-        assert_eq!(search(&root, "/", "x\u{FFFD}", 10).unwrap().len(), 2);
+        assert_eq!(search(&root, "/", "x\u{FFFD}", 10, &GO).unwrap().len(), 2);
         assert!(places(&root, "Root", &[]).iter().any(|p| p.name == "x\u{FFFD}" && open_dir(&root, &p.path).is_ok()));
 
         let e = encode_name(&raw(b"x\xe9"));
@@ -1217,8 +1276,8 @@ mod tests {
     #[test]
     fn sizes_say_when_they_are_partial() {
         let (_t, _path, root) = setup();
-        assert!(!size_up_to(&root, "/", 4).unwrap().partial);
-        let s = size_up_to(&root, "/docs", 2).unwrap();
+        assert!(!size_up_to(&root, "/", 4, &GO).unwrap().partial);
+        let s = size_up_to(&root, "/docs", 2, &GO).unwrap();
         assert!(s.partial && s.files + s.dirs == 2, "{s:?}");
     }
 
@@ -1290,5 +1349,51 @@ mod tests {
         symlink(outside.path(), path.join("docs/out")).unwrap();
         assert!(make_dirs(&root, "/docs", &["out".into(), "x".into()]).is_err());
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn renaming_onto_a_hard_link_is_refused() {
+        let (_t, path, root) = setup();
+        for new_name in ["b.txt", "A.txt"] {
+            fs::hard_link(path.join("docs/a.txt"), path.join("docs").join(new_name)).unwrap();
+            let r = rename(&root, &RenameReq { path: "/docs/a.txt".into(), new_name: new_name.into() });
+            assert_eq!(r.unwrap_err().status, axum::http::StatusCode::CONFLICT, "{new_name}");
+        }
+        // A case-only rename has just one of the names listed.
+        let docs = open_dir(&root, "/docs").unwrap();
+        assert!(!both_listed(&docs, os("a.txt"), os("a.TXT")).unwrap());
+    }
+
+    #[test]
+    fn moving_across_volumes_copies_then_deletes() {
+        let (_t, path, root) = setup();
+        symlink("a.txt", path.join("docs/ln")).unwrap();
+        fs::create_dir(path.join("to")).unwrap();
+        // Into a folder that can't be read, and so not synced.
+        let mode = |p: &str, m| fs::set_permissions(path.join(p), Permissions::from_mode(m)).unwrap();
+        mode("to", 0o300);
+        let to = open_dir(&root, "/to").unwrap();
+        move_across(root.dir(), os("docs"), &to).unwrap();
+        mode("to", 0o755);
+        assert!(!path.join("docs").exists());
+        assert_eq!(fs::read(path.join("to/docs/a.txt")).unwrap(), b"hello");
+        assert_eq!(fs::read(path.join("to/docs/sub/b.txt")).unwrap(), b"world!");
+        assert_eq!(fs::read_link(path.join("to/docs/ln")).unwrap(), Path::new("a.txt"));
+        move_across(&open_dir(&root, "/to/docs").unwrap(), os("a.txt"), root.dir()).unwrap();
+        assert!(path.join("a.txt").exists() && !path.join("to/docs/a.txt").exists());
+        // The source stays if it can't be copied as a whole.
+        let sub = open_dir(&root, "/to/docs/sub").unwrap();
+        rustix::fs::mknodat(&sub, "pipe", FileType::Fifo, rustix::fs::Mode::from_raw_mode(0o644), 0).unwrap();
+        assert!(move_across(root.dir(), os("to"), &sub).is_err());
+        assert!(path.join("to/docs/sub/b.txt").exists());
+    }
+
+    #[test]
+    fn walks_stop_when_told_to() {
+        let (_t, _path, root) = setup();
+        let stop = AtomicBool::new(true);
+        assert!(search(&root, "/", "txt", 10, &stop).unwrap().is_empty());
+        let s = size_of(&root, "/", &stop).unwrap();
+        assert!(s.partial && s.bytes == 0, "{s:?}");
     }
 }

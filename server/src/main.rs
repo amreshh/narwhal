@@ -26,7 +26,10 @@ use std::{
     ffi::OsString,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
@@ -518,6 +521,25 @@ where
     tokio::task::spawn_blocking(f).await?
 }
 
+/// `blocking` for walks through many folders. `f` gets a flag that is set
+/// when the client goes away (this future is dropped), so that a walk nobody
+/// waits for any more ends.
+async fn walk<T, F>(f: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&AtomicBool) -> ApiResult<T> + Send + 'static,
+{
+    struct SetOnDrop(Arc<AtomicBool>);
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let _guard = SetOnDrop(stop.clone());
+    blocking(move || f(&stop)).await
+}
+
 fn ensure_writable(cfg: &Config) -> ApiResult<()> {
     if cfg.read_only {
         Err(ApiError::forbidden("This storage is read-only"))
@@ -550,11 +572,11 @@ async fn list(State(cfg): State<AppState>, Query(q): Query<PathQuery>) -> ApiRes
 
 async fn search(State(cfg): State<AppState>, Query(q): Query<SearchQuery>) -> ApiResult<Json<Vec<Entry>>> {
     let limit = q.limit.unwrap_or(500).clamp(1, 5000);
-    blocking(move || fsops::search(&cfg.root, &q.path, &q.q, limit)).await.map(Json)
+    walk(move |stop| fsops::search(&cfg.root, &q.path, &q.q, limit, stop)).await.map(Json)
 }
 
 async fn size(State(cfg): State<AppState>, Query(q): Query<PathQuery>) -> ApiResult<Json<SizeReport>> {
-    blocking(move || fsops::size_of(&cfg.root, &q.path)).await.map(Json)
+    walk(move |stop| fsops::size_of(&cfg.root, &q.path, stop)).await.map(Json)
 }
 
 async fn mkdir(State(cfg): State<AppState>, Json(req): Json<CreateReq>) -> ApiResult<Json<String>> {
@@ -745,14 +767,17 @@ async fn upload(State(cfg): State<AppState>, Query(q): Query<UploadQuery>, body:
     let size = q.size;
     let final_name = blocking(move || {
         let name = OsString::from(name);
-        if q.retry {
-            if let Some(existing) = fsops::find_identical(&dir, &name, size, &expected) {
+        let existing = if q.retry { fsops::find_identical(&dir, &name, size, &expected) } else { None };
+        let got = match existing {
+            Some(existing) => {
                 let _ = dir.unlink(&tmp);
-                return Ok(existing);
+                existing
             }
-        }
-        // Never replaces an existing file, even one created meanwhile.
-        fsops::rename_unique(&dir, &tmp, &dir, &name).map_err(ApiError::from)
+            // Never replaces an existing file, even one created meanwhile.
+            None => fsops::rename_unique(&dir, &tmp, &dir, &name)?,
+        };
+        dir.sync()?; // The name; the content is synced already.
+        Ok(got)
     })
     .await?;
     guard.name = None;
@@ -1054,6 +1079,30 @@ mod tests {
         assert_eq!(s.put("a.txt&retry=true", b"other", "other".into()).await.path(), "/docs/a (1).txt");
         assert_eq!(s.put("a.txt", b"hello", "hello".into()).await.path(), "/docs/a (2).txt");
         assert_eq!(s.docs(), ["a (1).txt", "a (2).txt", "a.txt"]);
+    }
+
+    #[tokio::test]
+    async fn a_walk_ends_when_its_client_goes_away() {
+        let (started, wait_started) = tokio::sync::oneshot::channel();
+        let (ended, wait_ended) = tokio::sync::oneshot::channel();
+        let request = tokio::spawn(walk(move |stop| {
+            started.send(()).unwrap();
+            // (Not forever, so that the test can fail.)
+            for _ in 0..5000 {
+                if stop.load(Ordering::Relaxed) {
+                    ended.send(()).unwrap();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Ok(())
+        }));
+        wait_started.await.unwrap();
+        request.abort();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), wait_ended).await;
+        assert!(ended.is_ok_and(|e| e.is_ok()));
+        // One that is waited for isn't told to stop.
+        assert!(!walk(|stop| Ok(stop.load(Ordering::Relaxed))).await.unwrap());
     }
 
     #[tokio::test]

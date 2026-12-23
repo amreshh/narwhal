@@ -356,6 +356,21 @@ impl Dir {
         Ok(sys::utimensat(&self.0, name, &times, AtFlags::SYMLINK_NOFOLLOW)?)
     }
 
+    /// Wait until the names in this folder are on disk, so that new entries
+    /// are still there after a power cut. (What is in a file is synced through
+    /// the file.) Skipped where it can't be done: some filesystems don't sync
+    /// folders, and it takes permission to read this one.
+    pub fn sync(&self) -> io::Result<()> {
+        let fd = match self.open_self() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+            fd => fd?,
+        };
+        match sys::fsync(fd) {
+            Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS) => Ok(()),
+            res => Ok(res?),
+        }
+    }
+
     /// Where this folder is now, as a full path.
     pub fn real_path(&self) -> io::Result<PathBuf> {
         std::fs::read_link(fd_path(self))
@@ -410,6 +425,21 @@ impl Root {
         dir.stat().is_ok_and(|m| m.same_file(&self.meta))
     }
 
+    /// Whether `name` in `dir` is the entry no path may reach.
+    pub fn hides(&self, dir: &Dir, name: &OsStr) -> bool {
+        self.is_root(dir) && self.is_hidden(name)
+    }
+
+    /// Whether `name` in the root is the hidden entry. Compares the entries
+    /// too: a filesystem that ignores case has it under other spellings.
+    fn is_hidden(&self, name: &OsStr) -> bool {
+        name == self.hidden
+            || match (self.dir.lstat(name), self.dir.lstat(OsStr::new(self.hidden))) {
+                (Ok(this), Ok(hidden)) => this.same_file(&hidden),
+                _ => false,
+            }
+    }
+
     /// The folder `names` (plain names, no `..`) leads to.
     pub fn open_dir<S: AsRef<OsStr>>(&self, names: &[S]) -> io::Result<Dir> {
         match self.find(names)? {
@@ -434,7 +464,7 @@ impl Root {
                 stack.pop().ok_or_else(outside)?;
                 continue;
             }
-            if stack.is_empty() && name == self.hidden {
+            if stack.is_empty() && self.is_hidden(&name) {
                 return Err(io::ErrorKind::NotFound.into());
             }
             let here = stack.last().unwrap_or(&self.dir);
@@ -543,6 +573,21 @@ mod tests {
         assert!(root.find(&["h"]).is_err());
         assert!(root.find(&["self", ".hidden"]).is_err());
         assert!(root.find(&["a", ".hidden"]).is_ok(), "only the root's own entry is special");
+    }
+
+    #[test]
+    fn the_hidden_entry_is_unreachable_under_another_spelling() {
+        let (_t, path, root) = setup();
+        // A hard link stands in for a filesystem that ignores case: another
+        // name for the same entry.
+        fs::write(path.join(".hidden"), b"x").unwrap();
+        fs::hard_link(path.join(".hidden"), path.join(".HIDDEN")).unwrap();
+        fs::write(path.join("a/.hidden"), b"x").unwrap();
+        assert_eq!(root.find(&[".HIDDEN"]).err().unwrap().kind(), io::ErrorKind::NotFound);
+        assert!(root.hides(root.dir(), OsStr::new(".hidden")));
+        assert!(root.hides(root.dir(), OsStr::new(".HIDDEN")));
+        assert!(!root.hides(root.dir(), OsStr::new("a")));
+        assert!(!root.hides(&root.open_dir(&["a"]).unwrap(), OsStr::new(".hidden")));
     }
 
     /// The race behind the fix: a folder that was checked is swapped for a
