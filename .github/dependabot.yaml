@@ -1,6 +1,7 @@
 # Dependabot version updates. Only read from the default branch (main), and
 # PRs are opened against it too (no target-branch). Merging one releases the
-# next patch version, like any merge into main; sync dev with main after.
+# next patch version, like any merge into main, unless it only changes
+# .github/ (a new version of an action); sync dev with main after.
 #
 # "Dependabot security updates" is also on in the repo settings: when a
 # dependency gets a vulnerability with a fix, a PR opens right away, without
