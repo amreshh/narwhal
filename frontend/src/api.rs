@@ -39,17 +39,27 @@ async fn get<T: DeserializeOwned>(url: &str) -> ApiResult<T> {
     parse(resp).await
 }
 
+/// Ends a request when it's dropped.
+struct AbortOnDrop(AbortController);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort(); // Does nothing once the answer is in.
+    }
+}
+
+/// A GET request that ends when this future, or later the guard that comes
+/// with the response, is dropped. Keep the guard until the body is read.
+async fn send_abortable(url: &str) -> ApiResult<(Response, AbortOnDrop)> {
+    let request = AbortOnDrop(AbortController::new().map_err(js_err)?);
+    let resp = Request::get(url).abort_signal(Some(&request.0.signal())).send().await.map_err(|e| e.to_string())?;
+    Ok((resp, request))
+}
+
 /// `get` for what can take the server long. When this future is dropped, so
 /// is the request, and the server stops working on it.
 async fn get_abortable<T: DeserializeOwned>(url: &str) -> ApiResult<T> {
-    struct AbortOnDrop(AbortController);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort(); // Does nothing once the answer is in.
-        }
-    }
-    let request = AbortOnDrop(AbortController::new().map_err(js_err)?);
-    let resp = Request::get(url).abort_signal(Some(&request.0.signal())).send().await.map_err(|e| e.to_string())?;
+    let (resp, _request) = send_abortable(url).await?;
     parse(resp).await
 }
 
@@ -178,11 +188,12 @@ pub enum SendError {
 /// Ask whether an upload could work before sending its data: refused in the
 /// middle of that, it may look like a broken connection, which is retried.
 /// With the checksum, returns the file's path if an earlier attempt arrived.
+/// It has no time limit of its own; dropping this future ends the request.
 pub async fn check_upload(dir: &str, rel: &str, size: f64, sha256: Option<&str>) -> Result<Option<String>, SendError> {
     let sha256 = sha256.map(|s| format!("&sha256={s}")).unwrap_or_default();
     let url = format!("api/upload/check?path={}&rel={}&size={}{sha256}", enc(dir), enc(rel), size as u64);
     // Anything else is for the upload itself to find out.
-    let Ok(resp) = Request::get(&url).send().await else { return Ok(None) };
+    let Ok((resp, _request)) = send_abortable(&url).await else { return Ok(None) };
     match resp.status() {
         413 | 507 => Err(SendError::Fatal(parse::<Option<String>>(resp).await.err().unwrap_or_default())),
         _ => Ok(parse(resp).await.unwrap_or(None)),
@@ -196,7 +207,7 @@ const STALL_MS: f64 = 60_000.0;
 /// still writes the file to disk, compares it with an earlier attempt's, and
 /// may get it from a proxy that collects uploads first: 10 minutes, and more
 /// for a large file (as if that went at 10 MB/s).
-fn answer_ms(size: f64) -> f64 {
+pub fn answer_ms(size: f64) -> f64 {
     600_000.0 + size / 10_000.0
 }
 
