@@ -339,7 +339,9 @@ Every push and pull request runs one pipeline, `ci`:
 
 Changes to only the docs (Markdown files and `docs/`) skip the tests, build and
 release once the rest of the code has passed them. A pull request still runs the
-quick checks, the spell check among them.
+quick checks, the spell check among them. Changes to only `.github/` (and the docs)
+are checked and built like any other, but release nothing: the image would be the
+same. They're in the notes of the next release.
 
 The Rust jobs restore the dependencies they compiled before from the Actions
 cache, and only `main` saves it: after a merge, a `cache` job compiles what the
