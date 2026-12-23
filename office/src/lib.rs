@@ -19,12 +19,16 @@ mod zip;
 /// Most rows and columns kept of each sheet.
 pub const MAX_ROWS: usize = 500;
 pub const MAX_COLS: usize = 40;
+/// Most bytes of text kept of each cell and each sheet. A file can show one
+/// long text in every cell, so a tiny one could otherwise fill memory.
+const MAX_CELL: usize = 2_000;
+const MAX_SHEET: usize = 1_000_000;
 /// Most sheets and slides kept.
 pub const MAX_SHEETS: usize = 30;
 pub const MAX_SLIDES: usize = 300;
 /// Most paragraphs (and tables) kept of a document.
 const MAX_BLOCKS: usize = 3000;
-/// Most characters kept of a document's text.
+/// Most characters kept of a document's or presentation's text.
 const MAX_CHARS: usize = 400_000;
 
 /// What a preview shows.
@@ -64,7 +68,8 @@ pub struct Sheet {
     /// Cell texts from A1, every row equally long; at most
     /// `MAX_ROWS` × `MAX_COLS`.
     pub rows: Vec<Vec<String>>,
-    /// The sheet has cells beyond what is kept.
+    /// The sheet has cells beyond what is kept. (Texts that are cut off
+    /// themselves end in "…".)
     pub cut: bool,
 }
 
@@ -186,19 +191,56 @@ impl Doc {
     }
 }
 
-/// A sheet's cells, collected within `MAX_ROWS` × `MAX_COLS`.
+/// The start of `text`, at most `max` bytes long.
+fn clip(text: &str, max: usize) -> &str {
+    &text[..text.floor_char_boundary(max)]
+}
+
+/// A presentation of the slides that fit within the limits. The rest is not
+/// read, as many slides can share one long part of the file.
+pub(crate) fn presentation(all: impl Iterator<Item = Slide>) -> Preview {
+    let (mut slides, mut left) = (Vec::new(), MAX_CHARS);
+    for slide in all {
+        if slides.len() >= MAX_SLIDES || left == 0 {
+            return Preview::Slides { slides, cut: true };
+        }
+        let mut keep = |text: String| {
+            let kept = if text.len() > left { format!("{}…", clip(&text, left)) } else { text };
+            // One more, so that a great many short lines count too.
+            left = left.saturating_sub(kept.len() + 1);
+            (kept, left > 0)
+        };
+        let (title, mut fits) = keep(slide.title);
+        let mut lines = Vec::new();
+        for line in slide.lines {
+            if !fits {
+                slides.push(Slide { title, lines });
+                return Preview::Slides { slides, cut: true };
+            }
+            let (line, more) = keep(line);
+            lines.push(line);
+            fits = more;
+        }
+        slides.push(Slide { title, lines });
+    }
+    Preview::Slides { slides, cut: false }
+}
+
+/// A sheet's cells, collected within `MAX_ROWS` × `MAX_COLS` and `MAX_SHEET`.
 #[derive(Default)]
 pub(crate) struct Grid {
     rows: Vec<Vec<String>>,
+    /// Bytes of text in `rows`.
+    size: usize,
     pub cut: bool,
 }
 
 impl Grid {
-    pub fn set(&mut self, row: usize, col: usize, text: String) {
+    pub fn set(&mut self, row: usize, col: usize, text: &str) {
         if text.is_empty() {
             return;
         }
-        if row >= MAX_ROWS || col >= MAX_COLS {
+        if row >= MAX_ROWS || col >= MAX_COLS || self.size >= MAX_SHEET {
             self.cut = true;
             return;
         }
@@ -209,7 +251,9 @@ impl Grid {
         if r.len() <= col {
             r.resize(col + 1, String::new());
         }
-        r[col] = text;
+        self.size -= r[col].len();
+        r[col] = if text.len() > MAX_CELL { format!("{}…", clip(text, MAX_CELL)) } else { text.to_string() };
+        self.size += r[col].len();
     }
 
     pub fn into_sheet(self, name: String) -> Sheet {
@@ -272,12 +316,52 @@ mod tests {
     #[test]
     fn grids_are_bounded_and_square() {
         let mut g = Grid::default();
-        g.set(0, 2, "x".into());
-        g.set(1, 0, "y".into());
-        g.set(MAX_ROWS, 0, "far".into());
+        g.set(0, 2, "x");
+        g.set(1, 0, "y");
+        g.set(MAX_ROWS, 0, "far");
         let s = g.into_sheet("S".into());
         assert_eq!(s.rows, vec![vec!["", "", "x"], vec!["y", "", ""]]);
         assert!(s.cut);
+    }
+
+    #[test]
+    fn long_texts_are_cut_off() {
+        let mut g = Grid::default();
+        let long = "é".repeat(MAX_CELL);
+        g.set(0, 0, &long);
+        // Setting a cell again doesn't use up the sheet's limit.
+        for _ in 0..2 * MAX_SHEET / MAX_CELL {
+            g.set(0, 1, &long);
+        }
+        assert!(!g.cut);
+        assert_eq!(g.rows[0][0], "é".repeat(MAX_CELL / 2) + "…");
+        for row in 0..MAX_ROWS {
+            for col in 0..MAX_COLS {
+                g.set(row, col, &long);
+            }
+        }
+        let s = g.into_sheet("S".into());
+        assert!(s.cut);
+        let size: usize = s.rows.iter().flatten().map(String::len).sum();
+        assert!((MAX_SHEET..MAX_SHEET + 2 * MAX_CELL).contains(&size), "{size}");
+    }
+
+    #[test]
+    fn presentations_are_bounded() {
+        let slide = |text: &str, n| Slide { title: "T".into(), lines: vec![text.into(); n] };
+        let Preview::Slides { slides, cut } = presentation((0..3).map(|_| slide("line", 2))) else { panic!() };
+        assert_eq!((slides, cut), (vec![slide("line", 2); 3], false));
+        let Preview::Slides { slides, cut } = presentation((0..=MAX_SLIDES).map(|_| slide("", 0))) else { panic!() };
+        assert_eq!((slides.len(), cut), (MAX_SLIDES, true));
+        // Reading stops at the limit.
+        for (text, n) in [("x".repeat(MAX_CHARS / 2), 1), ("x".repeat(3 * MAX_CHARS), 1), ("".into(), MAX_CHARS)] {
+            let mut read = 0;
+            let all = std::iter::repeat_with(|| slide(&text, n)).inspect(|_| read += 1).take(100);
+            let Preview::Slides { slides, cut: true } = presentation(all) else { panic!() };
+            assert!(read <= 3 && slides.len() <= read, "{read}");
+            let size: usize = slides.iter().flat_map(|s| &s.lines).map(|l| l.len() + 1).sum();
+            assert!(size <= MAX_CHARS + 4, "{size}");
+        }
     }
 
     #[test]

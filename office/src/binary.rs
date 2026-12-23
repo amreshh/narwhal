@@ -4,8 +4,8 @@
 use crate::cfb::Cfb;
 use crate::numfmt::{self, Style};
 use crate::{
-    latin1, u16le, u32le, utf16, Block, Doc, Error, Grid, Preview, Sheet, Slide, Span, MAX_CHARS, MAX_SHEETS,
-    MAX_SLIDES,
+    latin1, presentation, u16le, u32le, utf16, Block, Doc, Error, Grid, Preview, Sheet, Slide, Span, MAX_CHARS,
+    MAX_SHEETS,
 };
 use std::collections::HashMap;
 
@@ -362,7 +362,7 @@ fn xls_sheet(wb: &[u8], at: usize, name: String, strings: &[String], styles: &[S
             0x000A => break,
             0x0207 => {
                 if let Some((r, c)) = pending.take() {
-                    grid.set(r, c, xl_string(b, 0, 2).unwrap_or_default());
+                    grid.set(r, c, &xl_string(b, 0, 2).unwrap_or_default());
                 }
                 continue;
             }
@@ -371,42 +371,40 @@ fn xls_sheet(wb: &[u8], at: usize, name: String, strings: &[String], styles: &[S
         let (Some(row), Some(col)) = (u16le(b, 0).map(usize::from), u16le(b, 2).map(usize::from)) else { continue };
         let xf = u16le(b, 4).unwrap_or(0);
         match kind {
-            0x00FD => {
-                grid.set(row, col, u32le(b, 6).and_then(|i| strings.get(i as usize)).cloned().unwrap_or_default())
-            }
-            0x0204 | 0x00D6 => grid.set(row, col, xl_string(b, 6, 2).unwrap_or_default()),
+            0x00FD => grid.set(row, col, u32le(b, 6).and_then(|i| strings.get(i as usize)).map_or("", String::as_str)),
+            0x0204 | 0x00D6 => grid.set(row, col, &xl_string(b, 6, 2).unwrap_or_default()),
             0x0203 => {
                 if let Some(v) = b.get(6..14) {
-                    grid.set(row, col, number(xf, f64::from_le_bytes(v.try_into().unwrap_or_default())));
+                    grid.set(row, col, &number(xf, f64::from_le_bytes(v.try_into().unwrap_or_default())));
                 }
             }
             0x027E => {
                 if let Some(v) = u32le(b, 6) {
-                    grid.set(row, col, number(xf, rk(v)));
+                    grid.set(row, col, &number(xf, rk(v)));
                 }
             }
             // MULRK: several RK numbers in a row.
             0x00BD => {
                 for k in 0..b.len().saturating_sub(6) / 6 {
                     if let (Some(xf), Some(v)) = (u16le(b, 4 + k * 6), u32le(b, 6 + k * 6)) {
-                        grid.set(row, col + k, number(xf, rk(v)));
+                        grid.set(row, col + k, &number(xf, rk(v)));
                     }
                 }
             }
             0x0205 => match (b.get(6), b.get(7)) {
-                (Some(&e), Some(1)) => grid.set(row, col, error_text(e).into()),
-                (Some(&v), Some(_)) => grid.set(row, col, if v != 0 { "TRUE" } else { "FALSE" }.into()),
+                (Some(&e), Some(1)) => grid.set(row, col, error_text(e)),
+                (Some(&v), Some(_)) => grid.set(row, col, if v != 0 { "TRUE" } else { "FALSE" }),
                 _ => {}
             },
             // FORMULA: the last result is kept with it.
             0x0006 => match b.get(6..14) {
                 Some(r) if r[6] == 0xFF && r[7] == 0xFF => match r[0] {
                     0 => pending = Some((row, col)),
-                    1 => grid.set(row, col, if r[2] != 0 { "TRUE" } else { "FALSE" }.into()),
-                    2 => grid.set(row, col, error_text(r[2]).into()),
+                    1 => grid.set(row, col, if r[2] != 0 { "TRUE" } else { "FALSE" }),
+                    2 => grid.set(row, col, error_text(r[2])),
                     _ => {}
                 },
-                Some(r) => grid.set(row, col, number(xf, f64::from_le_bytes(r.try_into().unwrap_or_default()))),
+                Some(r) => grid.set(row, col, &number(xf, f64::from_le_bytes(r.try_into().unwrap_or_default()))),
                 None => {}
             },
             _ => {}
@@ -484,13 +482,11 @@ fn ppt(s: &[u8]) -> Result<Preview, Error> {
         at = end.max(at + 8);
     }
     let has_text = |v: &[Slide]| v.iter().any(|s| !s.title.is_empty() || !s.lines.is_empty());
-    let mut slides = if has_text(&listed) || !has_text(&drawn) { listed } else { drawn };
-    let cut = slides.len() > MAX_SLIDES;
-    slides.truncate(MAX_SLIDES);
+    let slides = if has_text(&listed) || !has_text(&drawn) { listed } else { drawn };
     if slides.is_empty() {
         return Err(Error::Unsupported);
     }
-    Ok(Preview::Slides { slides, cut })
+    Ok(presentation(slides.into_iter()))
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
 use crate::ooxml::{split, Body};
 use crate::xml::{Tok, Xml};
 use crate::zip::Zip;
-use crate::{add, Error, Fmt, Grid, Preview, Slide, Span, MAX_COLS, MAX_ROWS, MAX_SHEETS, MAX_SLIDES};
+use crate::{add, presentation, Error, Fmt, Grid, Preview, Slide, Span, MAX_COLS, MAX_ROWS, MAX_SHEETS, MAX_SLIDES};
 use std::collections::HashMap;
 
 /// The document, if `zip` is an OpenDocument file.
@@ -145,8 +145,9 @@ fn sheets(xml: &str) -> Preview {
     let mut out = Vec::new();
     let mut grid: Option<(String, Grid)> = None;
     let (mut row, mut col, mut row_repeat) = (0usize, 0usize, 1usize);
-    // The current row's cells, and the cell being read (repeat, text).
-    let mut row_cells: Vec<(usize, String)> = Vec::new();
+    // The current row's cells (column, repeat, text), and the cell being
+    // read (repeat, text).
+    let mut row_cells: Vec<(usize, usize, String)> = Vec::new();
     let mut cell: Option<(usize, String)> = None;
     let mut in_p = false;
     let mut x = Xml::new(xml);
@@ -199,9 +200,7 @@ fn sheets(xml: &str) -> Preview {
                     if let Some((repeat, text)) = cell.take() {
                         // Repeats of empty cells (often thousands) take no work.
                         if !text.is_empty() {
-                            for k in 0..repeat.min(MAX_COLS.saturating_sub(col).max(1)) {
-                                row_cells.push((col + k, text.clone()));
-                            }
+                            row_cells.push((col, repeat.min(MAX_COLS.saturating_sub(col).max(1)), text));
                         }
                         col = col.saturating_add(repeat);
                     }
@@ -210,8 +209,10 @@ fn sheets(xml: &str) -> Preview {
                     if let Some((_, g)) = grid.as_mut() {
                         if !row_cells.is_empty() {
                             for r in 0..row_repeat.min(MAX_ROWS.saturating_sub(row).max(1)) {
-                                for (c, text) in &row_cells {
-                                    g.set(row + r, *c, text.clone());
+                                for (c, repeat, text) in &row_cells {
+                                    for k in 0..*repeat {
+                                        g.set(row + r, c + k, text);
+                                    }
                                 }
                             }
                         }
@@ -231,7 +232,7 @@ fn sheets(xml: &str) -> Preview {
 }
 
 fn slides(xml: &str) -> Preview {
-    let (mut slides, mut cut) = (Vec::new(), false);
+    let mut slides = Vec::new();
     let mut slide: Option<Slide> = None;
     let (mut title_shape, mut lines, mut line, mut in_p) = (false, Vec::<String>::new(), String::new(), 0usize);
     let mut x = Xml::new(xml);
@@ -245,8 +246,8 @@ fn slides(xml: &str) -> Preview {
         if let Some(t) = tag {
             match name {
                 "page" => {
-                    if slides.len() >= MAX_SLIDES {
-                        cut = true;
+                    // One more than is kept shows that there are more.
+                    if slides.len() > MAX_SLIDES {
                         break;
                     }
                     slide = Some(Slide::default());
@@ -294,7 +295,7 @@ fn slides(xml: &str) -> Preview {
             }
         }
     }
-    Preview::Slides { slides, cut }
+    presentation(slides.into_iter())
 }
 
 #[cfg(test)]
@@ -346,6 +347,24 @@ mod tests {
         assert_eq!(sheets.len(), 1);
         assert_eq!((sheets[0].name.as_str(), sheets[0].cut), ("Data", false));
         assert_eq!(sheets[0].rows, vec![vec!["a".to_string(), "r".into(), "r".into()]]);
+    }
+
+    /// A long text in a cell that repeats would take 40 GB if all of it was
+    /// kept, from a file of a few KB.
+    #[test]
+    fn repeated_long_texts_stay_small() {
+        let content = format!(
+            r#"<office:document-content><office:body><office:spreadsheet><table:table table:name="Data">
+            <table:table-row table:number-rows-repeated="500"><table:table-cell table:number-columns-repeated="40"><text:p>{}</text:p></table:table-cell></table:table-row>
+            </table:table></office:spreadsheet></office:body></office:document-content>"#,
+            "a".repeat(2_000_000)
+        );
+        let Ok(Preview::Sheets(sheets)) = parse(&odf("application/vnd.oasis.opendocument.spreadsheet", &content))
+        else {
+            panic!()
+        };
+        assert!(sheets[0].cut);
+        assert!(sheets[0].rows.iter().flatten().map(String::len).sum::<usize>() < 2 * crate::MAX_SHEET);
     }
 
     #[test]

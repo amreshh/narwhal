@@ -3,7 +3,8 @@
 use crate::numfmt::{self, Style};
 use crate::xml::{Tok, Xml};
 use crate::zip::{join, Zip};
-use crate::{add, plain, Block, Doc, Error, Fmt, Grid, Preview, Sheet, Slide, Span, MAX_SHEETS, MAX_SLIDES};
+use crate::{add, plain, presentation, Block, Doc, Error, Fmt, Grid, Preview, Sheet, Slide, Span, MAX_SHEETS};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// The document, if `zip` is an Office Open XML package.
@@ -423,7 +424,7 @@ fn sheet(xml: &str, cut: bool, name: String, book: &Book) -> Sheet {
                 "t" => in_t = false,
                 "c" => {
                     if let Some((r, c, kind, style, value)) = cell.take() {
-                        grid.set(r, c, cell_text(kind.as_deref(), style, value, book));
+                        grid.set(r, c, &cell_text(kind.as_deref(), style, value, book));
                     }
                 }
                 _ => {}
@@ -433,15 +434,18 @@ fn sheet(xml: &str, cut: bool, name: String, book: &Book) -> Sheet {
     grid.into_sheet(name)
 }
 
-fn cell_text(kind: Option<&str>, style: usize, value: String, book: &Book) -> String {
+/// (Shared strings are borrowed: many cells can show the same long one.)
+fn cell_text<'a>(kind: Option<&str>, style: usize, value: String, book: &'a Book) -> Cow<'a, str> {
     match kind {
-        Some("s") => value.trim().parse::<usize>().ok().and_then(|i| book.strings.get(i)).cloned().unwrap_or_default(),
-        Some("b") => if value.trim() == "1" { "TRUE" } else { "FALSE" }.to_string(),
+        Some("s") => {
+            value.trim().parse::<usize>().ok().and_then(|i| book.strings.get(i)).map(Cow::from).unwrap_or_default()
+        }
+        Some("b") => if value.trim() == "1" { "TRUE" } else { "FALSE" }.into(),
         // Text, formula text, errors (#DIV/0!) and ISO dates as they are.
-        Some("inlineStr" | "str" | "e" | "d") => value,
+        Some("inlineStr" | "str" | "e" | "d") => value.into(),
         _ => match value.trim().parse::<f64>() {
-            Ok(v) => numfmt::show(v, book.styles.get(style).copied().unwrap_or_default(), book.date1904),
-            Err(_) => value,
+            Ok(v) => numfmt::show(v, book.styles.get(style).copied().unwrap_or_default(), book.date1904).into(),
+            Err(_) => value.into(),
         },
     }
 }
@@ -516,9 +520,7 @@ fn pptx(zip: &Zip, part: &str) -> Result<Preview, Error> {
         found.sort();
         order = found.into_iter().map(|(_, n)| n).collect();
     }
-    let cut = order.len() > MAX_SLIDES;
-    let slides = order.iter().take(MAX_SLIDES).filter_map(|p| zip.text(p)).map(|(xml, _)| slide(&xml)).collect();
-    Ok(Preview::Slides { slides, cut })
+    Ok(presentation(order.iter().filter_map(|p| zip.text(p)).map(|(xml, _)| slide(&xml))))
 }
 
 /// One slide's text: the title placeholder, then everything else.

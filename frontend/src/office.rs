@@ -168,7 +168,7 @@ fn sheet_table(s: &Sheet) -> AnyView {
                 </tbody>
             </table>
         </div>
-        {s.cut.then(|| note(format!("Showing the first {MAX_ROWS} rows and {MAX_COLS} columns.")))}
+        {s.cut.then(|| note(format!("Only the beginning is shown (at most {MAX_ROWS} rows and {MAX_COLS} columns).")))}
     }
     .into_any()
 }
@@ -242,7 +242,7 @@ fn presentation(slides: &[Slide], cut: bool) -> AnyView {
                 })
                 .collect_view()}
         </ol>
-        {cut.then(|| note("Only the first slides are shown.".into()))}
+        {cut.then(|| note("Only the beginning of the presentation is shown.".into()))}
     }
     .into_any()
 }
