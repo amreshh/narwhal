@@ -2,6 +2,7 @@
 //!
 //! All paths exchanged over the API are *virtual* paths: they always start
 //! with `/` and are relative to the server's configured root directory.
+//! Names on disk need not be valid UTF-8; see `raw_char` for how those travel.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,13 +16,15 @@ pub enum EntryKind {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Entry {
+    /// The name to show. `path` is what identifies the entry.
     pub name: String,
     /// Virtual path, e.g. `/photos/2024/beach.jpg`.
     pub path: String,
     pub kind: EntryKind,
     /// Size in bytes (0 for directories).
     pub size: u64,
-    /// Number of entries inside a directory (None for files).
+    /// Number of entries inside a directory, counted up to `MAX_CHILDREN`.
+    /// None for files, and for folders there was no time to count.
     pub children: Option<u32>,
     /// Last modification time, seconds since the Unix epoch.
     pub modified: Option<i64>,
@@ -30,6 +33,9 @@ pub struct Entry {
     /// Unix permission bits (e.g. 0o644), if available.
     pub mode: Option<u32>,
 }
+
+/// Folders with more entries than this are shown as having "10000+".
+pub const MAX_CHILDREN: u32 = 10_000;
 
 impl Entry {
     pub fn is_dir(&self) -> bool {
@@ -143,6 +149,9 @@ pub struct SizeReport {
     pub bytes: u64,
     pub files: u64,
     pub dirs: u64,
+    /// The folder has too many entries to visit: these are lower bounds.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -174,6 +183,29 @@ pub fn vname(path: &str) -> &str {
     trimmed.rsplit('/').next().unwrap_or("")
 }
 
+/// Private-use characters that stand for raw bytes: `RAW + 0x80..=0xFF`.
+const RAW: u32 = 0x10_FE00;
+
+/// The character that stands for `byte` (0x80 or higher) in a virtual path,
+/// where the name on disk is not valid UTF-8. JSON and URLs can only carry
+/// text, and replacing the byte would lose which file is meant.
+pub fn raw_char(byte: u8) -> char {
+    debug_assert!(byte >= 0x80, "ASCII is always valid");
+    char::from_u32(RAW + u32::from(byte)).unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
+/// The byte `c` stands for, if it is one of `raw_char`'s. Never ASCII, so
+/// never a `/` or a `.`.
+pub fn raw_byte(c: char) -> Option<u8> {
+    u8::try_from(u32::from(c).checked_sub(RAW)?).ok().filter(|b| *b >= 0x80)
+}
+
+/// A virtual path or name as people should see it: bytes that are not text
+/// become the replacement character.
+pub fn shown(path: &str) -> String {
+    path.chars().map(|c| if raw_byte(c).is_some() { char::REPLACEMENT_CHARACTER } else { c }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +219,16 @@ mod tests {
         assert_eq!(vparent("/"), "/");
         assert_eq!(vname("/a/b.txt"), "b.txt");
         assert_eq!(vname("/"), "");
+    }
+
+    #[test]
+    fn raw_bytes() {
+        for b in 0x80..=0xFF {
+            assert_eq!(raw_byte(raw_char(b)), Some(b));
+        }
+        for c in ['/', '.', 'é', '\u{FFFD}', '\u{10FE7F}', '\u{10FF00}', char::MAX] {
+            assert_eq!(raw_byte(c), None, "{c:?}");
+        }
+        assert_eq!(shown(&format!("/é/x{}.txt", raw_char(0xE9))), "/é/x\u{FFFD}.txt");
     }
 }

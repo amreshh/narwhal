@@ -9,7 +9,9 @@
 //! Symlinks are followed here, by hand, and only while they stay inside the
 //! root.
 
-use rustix::fs::{self as sys, AtFlags, FileType, Mode, OFlags, RenameFlags};
+use rustix::fs::{
+    self as sys, AtFlags, FileType, Mode, OFlags, RenameFlags, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT,
+};
 use rustix::io::Errno;
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
@@ -18,6 +20,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 /// Opening a folder only to look things up in it (or a file only to name
 /// it) needs no read permission.
@@ -58,6 +61,7 @@ pub struct Meta {
     pub mode: u32,
     /// Last modification, seconds since the Unix epoch.
     pub modified: i64,
+    modified_nsec: i64,
     dev: u64,
     ino: u64,
 }
@@ -90,6 +94,7 @@ impl From<sys::Stat> for Meta {
             len: s.st_size as u64,
             mode: s.st_mode as u32 & 0o7777,
             modified: s.st_mtime as i64,
+            modified_nsec: s.st_mtime_nsec as i64,
             dev: s.st_dev as u64,
             ino: s.st_ino as u64,
         }
@@ -283,20 +288,46 @@ impl Dir {
     }
 
     /// Rename `name` to `to_name` in `to`, failing with `AlreadyExists`
-    /// instead of replacing an existing entry. Atomic where the filesystem
-    /// supports `RENAME_NOREPLACE`.
+    /// instead of replacing an existing entry.
     pub fn rename_noreplace(&self, name: &OsStr, to: &Dir, to_name: &OsStr) -> io::Result<()> {
         match sys::renameat_with(&self.0, name, &to.0, to_name, RenameFlags::NOREPLACE) {
             Ok(()) => Ok(()),
-            // Filesystems without RENAME_NOREPLACE: check, then rename.
-            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
-                if to.lstat(to_name).is_ok() {
-                    return Err(io::ErrorKind::AlreadyExists.into());
-                }
-                self.rename(name, to, to_name)
-            }
+            // Filesystems without RENAME_NOREPLACE, e.g. NFS and CephFS.
+            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => self.link_noreplace(name, to, to_name),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// `rename_noreplace` in two steps: a hard link is only created if the
+    /// new name is free (also when another server wants the same one), then
+    /// the old name is removed.
+    fn link_noreplace(&self, name: &OsStr, to: &Dir, to_name: &OsStr) -> io::Result<()> {
+        if self.lstat(name)?.is_dir() {
+            return self.check_then_rename(name, to, to_name); // Folders can't be linked.
+        }
+        match sys::linkat(&self.0, name, &to.0, to_name, AtFlags::empty()) {
+            Ok(()) => {}
+            // No hard links on this filesystem, or not to this file.
+            Err(Errno::PERM | Errno::OPNOTSUPP | Errno::NOSYS | Errno::MLINK) => {
+                return self.check_then_rename(name, to, to_name)
+            }
+            Err(e) => return Err(e.into()),
+        }
+        ignore_missing(self.unlink(name)).inspect_err(|_| {
+            let _ = to.unlink(to_name);
+        })
+    }
+
+    /// The last resort. One at a time, so that two requests to this server
+    /// can't both find the name free. Another server or program still could,
+    /// but not lose a folder to it: a rename only ever replaces an empty one.
+    fn check_then_rename(&self, name: &OsStr, to: &Dir, to_name: &OsStr) -> io::Result<()> {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _lock = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        if to.lstat(to_name).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        self.rename(name, to, to_name)
     }
 
     /// Rename `name` to `to_name` in `to`, replacing what is there.
@@ -307,6 +338,22 @@ impl Dir {
     /// Set this folder's permission bits.
     pub fn set_mode(&self, mode: u32) -> io::Result<()> {
         Ok(sys::fchmod(self.open_self()?, Mode::from_raw_mode(mode))?)
+    }
+
+    /// Give `name` itself (a symlink is not followed) the modification time
+    /// in `meta`.
+    pub fn set_modified(&self, name: &OsStr, meta: &Meta) -> io::Result<()> {
+        self.set_mtime(name, Timespec { tv_sec: meta.modified as _, tv_nsec: meta.modified_nsec as _ })
+    }
+
+    /// Mark `name` as modified now.
+    pub fn touch(&self, name: &OsStr) -> io::Result<()> {
+        self.set_mtime(name, Timespec { tv_sec: 0, tv_nsec: UTIME_NOW })
+    }
+
+    fn set_mtime(&self, name: &OsStr, last_modification: Timespec) -> io::Result<()> {
+        let times = Timestamps { last_access: Timespec { tv_sec: 0, tv_nsec: UTIME_OMIT }, last_modification };
+        Ok(sys::utimensat(&self.0, name, &times, AtFlags::SYMLINK_NOFOLLOW)?)
     }
 
     /// Where this folder is now, as a full path.
@@ -514,6 +561,57 @@ mod tests {
         assert!(b.open_file(OsStr::new("secret.txt")).is_err());
         // ...and a fresh lookup refuses the link.
         assert_eq!(root.find(&["a", "b", "secret.txt"]).err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// The ways to rename where RENAME_NOREPLACE is missing (NFS, CephFS).
+    #[test]
+    fn renaming_without_kernel_support_never_replaces() {
+        let (_t, path, root) = setup();
+        let (dir, os) = (root.dir(), OsStr::new);
+        type Rename = fn(&Dir, &OsStr, &Dir, &OsStr) -> io::Result<()>;
+        for rename in [Dir::link_noreplace as Rename, Dir::check_then_rename] {
+            fs::write(path.join("one"), b"one").unwrap();
+            fs::write(path.join("two"), b"two").unwrap();
+            fs::create_dir(path.join("folder")).unwrap();
+            symlink("nowhere", path.join("link")).unwrap();
+            for (from, to) in [("one", "two"), ("one", "folder"), ("one", "link"), ("folder", "two"), ("folder", "a")] {
+                let err = rename(dir, os(from), dir, os(to)).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{from} to {to}");
+            }
+            assert_eq!(fs::read(path.join("one")).unwrap(), b"one");
+            assert_eq!(fs::read(path.join("two")).unwrap(), b"two");
+            for (from, to) in [("one", "1"), ("folder", "f"), ("link", "l")] {
+                rename(dir, os(from), dir, os(to)).unwrap();
+                assert!(dir.lstat(os(from)).is_err(), "{from} is gone");
+            }
+            assert_eq!(fs::read(path.join("1")).unwrap(), b"one");
+            assert_eq!(fs::read_link(path.join("l")).unwrap(), Path::new("nowhere"));
+            assert_eq!(rename(dir, os("one"), dir, os("x")).unwrap_err().kind(), io::ErrorKind::NotFound);
+            for name in ["1", "f", "l", "two"] {
+                dir.remove(os(name)).unwrap();
+            }
+        }
+    }
+
+    /// Many at once want the same name: exactly one gets it.
+    #[test]
+    fn simultaneous_renames_without_kernel_support_lose_nothing() {
+        let (_t, path, root) = setup();
+        for i in 0..32 {
+            fs::write(path.join(format!("up{i}")), format!("{i}")).unwrap();
+        }
+        let won: Vec<usize> = std::thread::scope(|s| {
+            let dir = root.dir();
+            let threads: Vec<_> = (0..32)
+                .map(|i| {
+                    s.spawn(move || dir.link_noreplace(OsStr::new(&format!("up{i}")), dir, OsStr::new("same")).is_ok())
+                })
+                .collect();
+            threads.into_iter().enumerate().filter_map(|(i, t)| t.join().unwrap().then_some(i)).collect()
+        });
+        assert_eq!(won.len(), 1);
+        assert_eq!(fs::read_to_string(path.join("same")).unwrap(), won[0].to_string());
+        assert_eq!((0..32).filter(|i| path.join(format!("up{i}")).exists()).count(), 31);
     }
 
     #[test]

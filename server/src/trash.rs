@@ -7,8 +7,8 @@
 
 use crate::confined::{Dir, Root};
 use crate::error::{ApiError, ApiResult};
-use crate::fsops::{self, check_name, components, entry_nofollow, normalize_virtual, now, rename_unique};
-use narwhal_shared::{vjoin, vname, vparent, OpReport, TrashItem};
+use crate::fsops::{self, encode_name, entry_nofollow, label, normalize_virtual, now, rename_unique};
+use narwhal_shared::{vjoin, vparent, OpReport, TrashItem};
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
@@ -20,6 +20,15 @@ pub const DIR: &str = ".narwhal-trash";
 /// A record younger than this is never treated as stale: its item may be
 /// moving into the Trash right now.
 const RECORD_GRACE_SECS: i64 = 300;
+
+/// Remove the record of an item that is gone, unless the item may still be
+/// on its way in.
+fn drop_stale_record(info: &Dir, id: &str) {
+    let rec = record(id);
+    if info.lstat(&rec).is_ok_and(|m| now() - m.modified > RECORD_GRACE_SECS) {
+        let _ = info.unlink(&rec);
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Meta {
@@ -87,13 +96,6 @@ fn ids(info: &Dir) -> Vec<String> {
         .filter_map(|(name, _)| name.to_str()?.strip_suffix(".json").map(str::to_string))
         .filter(|id| valid_id(id))
         .collect()
-}
-
-fn label(vp: &str) -> &str {
-    match vname(vp) {
-        "" => "/",
-        n => n,
-    }
 }
 
 /// Number of items in the Trash (without creating it).
@@ -166,19 +168,12 @@ fn trash_one(root: &Root, files: &Dir, info: &Dir, vp: &str) -> ApiResult<String
 pub fn list(root: &Root) -> ApiResult<Vec<TrashItem>> {
     let Some((files, info)) = dirs(root, false)? else { return Ok(Vec::new()) };
     let mut out = Vec::new();
+    let counter = fsops::Counter::new();
     for id in ids(&info) {
         let Ok(meta) = read_meta(&info, &id) else { continue };
-        let name = vname(&meta.path).to_string();
-        match entry_nofollow(&files, OsStr::new(&id), &name, meta.path) {
+        match entry_nofollow(&files, OsStr::new(&id), meta.path, &counter) {
             Some(entry) => out.push(TrashItem { id, entry, deleted: meta.deleted }),
-            // The item itself is gone: drop the stale record, unless the
-            // item may still be on its way in.
-            None => {
-                let rec = record(&id);
-                if info.lstat(&rec).is_ok_and(|m| now() - m.modified > RECORD_GRACE_SECS) {
-                    let _ = info.unlink(&rec);
-                }
-            }
+            None => drop_stale_record(&info, &id),
         }
     }
     out.sort_by_key(|t| std::cmp::Reverse(t.deleted));
@@ -199,14 +194,17 @@ pub fn restore(root: &Root, ids: &[String]) -> OpReport {
                 return Err(ApiError::not_found("No such item in the Trash"));
             };
             let meta = read_meta(info, id)?;
-            // The record names the item; fall back to the id for a broken one.
-            name = check_name(vname(&meta.path)).unwrap_or_else(|_| id.clone());
+            // The record names the item, which had this name before: it isn't
+            // held to the rules for new names. A broken record may have none;
+            // fall back to the id.
+            let mut dirs = fsops::names(&meta.path)?;
+            let old_name = dirs.pop().unwrap_or_else(|| id.into());
+            name = label(&encode_name(&old_name));
             files.lstat(OsStr::new(id))?;
-            let vdir = vparent(&meta.path);
-            let dir = fsops::make_dirs(root, "/", &components(&vdir)?)?;
-            let target = rename_unique(files, OsStr::new(id), &dir, OsStr::new(&name))?;
+            let dir = fsops::make_dirs(root, "/", &dirs)?;
+            let target = rename_unique(files, OsStr::new(id), &dir, &old_name)?;
             let _ = info.unlink(&record(id));
-            Ok(vjoin(&normalize_virtual(&vdir)?, &target.to_string_lossy()))
+            Ok(vjoin(&normalize_virtual(&vparent(&meta.path))?, &encode_name(&target)))
         })();
         match res {
             Ok(path) => {
@@ -222,11 +220,12 @@ pub fn restore(root: &Root, ids: &[String]) -> OpReport {
 fn purge_one(files: &Dir, info: &Dir, id: &str) -> ApiResult<()> {
     check_id(id)?;
     match files.remove(OsStr::new(id)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(()) => {
+            let _ = info.unlink(&record(id));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => drop_stale_record(info, id),
         Err(e) => return Err(e.into()),
     }
-    let _ = info.unlink(&record(id));
     Ok(())
 }
 
@@ -246,7 +245,7 @@ pub fn purge(root: &Root, ids: &[String]) -> OpReport {
         match purge_one(&files, &info, id) {
             Ok(()) => report.done += 1,
             Err(e) => {
-                let name = read_meta(&info, id).map(|m| vname(&m.path).to_string()).unwrap_or(id.clone());
+                let name = read_meta(&info, id).map(|m| label(&m.path)).unwrap_or(id.clone());
                 report.errors.push(format!("{name}: {}", e.message));
             }
         }
@@ -255,15 +254,31 @@ pub fn purge(root: &Root, ids: &[String]) -> OpReport {
 }
 
 /// Delete everything in the Trash, including leftovers without a record.
+/// Deleting can take a while; what is moved to the Trash meanwhile stays.
 pub fn empty(root: &Root) -> OpReport {
     let Ok(Some((files, info))) = dirs(root, false) else { return purge(root, &[]) };
     let mut report = purge(root, &ids(&info));
+    remove_leftovers(&files, &info, &mut report);
+    report
+}
+
+/// Remove items that have no record. An item's record is written before the
+/// item is moved in, so one with a record was just trashed (or could not be
+/// deleted, which is reported already).
+fn remove_leftovers(files: &Dir, info: &Dir, report: &mut OpReport) {
     for (name, _) in files.entries().unwrap_or_default() {
-        if let Err(e) = files.remove(&name) {
-            report.errors.push(format!("{}: {}", name.to_string_lossy(), ApiError::from(e).message));
+        let mut rec = name.clone();
+        rec.push(".json");
+        if !info.lstat(&rec).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            continue;
+        }
+        match files.remove(&name) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                report.errors.push(format!("{}: {}", name.display(), ApiError::from(e).message));
+            }
+            _ => {}
         }
     }
-    report
 }
 
 /// Delete items that have been in the Trash for more than `days` days.
@@ -345,6 +360,41 @@ mod tests {
     }
 
     #[test]
+    fn items_trashed_while_it_is_emptied_are_kept() {
+        let (_t, path, root) = setup();
+        let r = trash(&root, &["/docs/a.txt".into()]);
+        fs::write(path.join(DIR).join("files/leftover"), b"x").unwrap();
+        // The last step of `empty`, as if a.txt was trashed after the list of
+        // what to delete was made.
+        let (files, info) = dirs(&root, false).unwrap().unwrap();
+        let mut report = OpReport::default();
+        remove_leftovers(&files, &info, &mut report);
+        assert_eq!(report, OpReport::default());
+        assert_eq!(files.entries().unwrap().len(), 1, "only the leftover is gone");
+        assert_eq!(restore(&root, &r.ids).done, 1);
+        assert_eq!(fs::read(path.join("docs/a.txt")).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn items_are_restored_under_their_own_name() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_t, path, root) = setup();
+        let names = ["back\\slash.txt", " spaces ", "new\nline"].map(OsStr::new);
+        for name in names.into_iter().chain([OsStr::from_bytes(b"x\xe9.txt")]) {
+            let dir = path.join("docs").join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(name), b"x").unwrap();
+            let vpath = format!("/docs/{0}/{0}", encode_name(name));
+            let r = trash(&root, std::slice::from_ref(&vpath));
+            assert_eq!(list(&root).unwrap()[0].entry.path, vpath);
+            fs::remove_dir(&dir).unwrap();
+            let r = restore(&root, &r.ids);
+            assert_eq!((r.ids, r.errors), (vec![vpath], vec![]));
+            assert!(dir.join(name).exists());
+        }
+    }
+
+    #[test]
     fn records_of_items_on_their_way_in_are_kept() {
         let (_t, path, root) = setup();
         let r = trash(&root, &["/docs/a.txt".into()]);
@@ -352,6 +402,8 @@ mod tests {
         fs::rename(path.join(DIR).join("files").join(&r.ids[0]), path.join("away")).unwrap();
         assert!(list(&root).unwrap().is_empty());
         assert_eq!(count(&root), 1, "a fresh record survives a listing");
+        empty(&root);
+        assert_eq!(count(&root), 1, "and emptying the Trash");
     }
 
     #[test]
@@ -359,7 +411,7 @@ mod tests {
         let (_t, path, root) = setup();
         trash(&root, &["/docs/a.txt".into()]);
         assert!(fsops::open_dir(&root, &format!("/{DIR}/files")).is_err());
-        assert!(fsops::list_dir(&root, "/").unwrap().entries.iter().all(|e| e.name != DIR));
+        assert!(fsops::list_dir(&root, "/", true).unwrap().entries.iter().all(|e| e.name != DIR));
         assert!(fsops::sanitize_name(DIR).is_err());
         assert!(restore(&root, &["../../docs".into()]).errors.len() == 1);
         assert!(purge(&root, &["../docs".into()]).errors.len() == 1);
@@ -367,7 +419,7 @@ mod tests {
         assert!(trash(&root, &["/".into()]).errors.len() == 1);
         // Not through a symlink either.
         std::os::unix::fs::symlink(DIR, path.join("t")).unwrap();
-        assert!(fsops::list_dir(&root, "/t").is_err());
+        assert!(fsops::list_dir(&root, "/t", true).is_err());
     }
 
     #[test]

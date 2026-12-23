@@ -37,7 +37,9 @@ pub fn format_eta(secs: f64) -> String {
 }
 
 pub fn format_items(n: u32) -> String {
-    if n == 1 {
+    if n >= narwhal_shared::MAX_CHILDREN {
+        format!("{n}+ items") // Counting stopped there.
+    } else if n == 1 {
         "1 item".into()
     } else {
         format!("{n} items")

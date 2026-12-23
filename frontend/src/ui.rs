@@ -10,7 +10,7 @@ use crate::{
     util::{self, format_date, format_size, size_text, type_label},
 };
 use leptos::{ev, html, prelude::*, task::spawn_local};
-use narwhal_shared::{vname, vparent, Entry};
+use narwhal_shared::{shown, vname, vparent, Entry};
 use wasm_bindgen::JsCast;
 
 pub(crate) fn use_st() -> AppState {
@@ -537,7 +537,7 @@ fn Places() -> impl IntoView {
                                 class="place"
                                 class:current=move || current() == p1
                                 class:droptarget=move || st.drop_target.with(|d| d.as_deref() == Some(p2.as_str()))
-                                title=place.path.clone()
+                                title=shown(&place.path)
                                 on:click=move |_| st.navigate(st.active_index(), p3.clone())
                                 on:dragover=move |ev: ev::DragEvent| {
                                     ev.prevent_default();
@@ -783,7 +783,7 @@ fn LocationBar(idx: usize) -> impl IntoView {
             .map(|seg| {
                 acc.push('/');
                 acc.push_str(seg);
-                (seg.to_string(), acc.clone())
+                (shown(seg), acc.clone())
             })
             .collect::<Vec<_>>()
     };
@@ -1120,8 +1120,10 @@ fn Item(idx: usize, pos: usize, entry: Entry) -> impl IntoView {
             view! { <span class="name">{name.clone()}</span> }.into_any()
         }
     };
-    let subtitle =
-        p.results.with_untracked(|r| r.is_some()).then(|| view! { <span class="where">{vparent(&entry.path)}</span> });
+    let subtitle = p
+        .results
+        .with_untracked(|r| r.is_some())
+        .then(|| view! { <span class="where">{shown(&vparent(&entry.path))}</span> });
 
     view! {
         <div
@@ -1134,7 +1136,7 @@ fn Item(idx: usize, pos: usize, entry: Entry) -> impl IntoView {
             class:dim={entry.hidden}
             aria-selected=move || if p.selected.with(|s| s.contains(&entry.path)) { "true" } else { "false" }
             data-pos=pos.to_string()
-            title=path.clone()
+            title=shown(&path)
             draggable=move || if renaming2() { "false" } else { "true" }
             on:click=on_click
             on:dblclick=on_dbl
@@ -1402,7 +1404,7 @@ fn DialogHost() -> impl IntoView {
                 .into_any(),
                 Dialog::ConfirmDelete(paths) => {
                     let what = match paths.as_slice() {
-                        [one] => format!("“{}”", vname(one)),
+                        [one] => format!("“{}”", shown(vname(one))),
                         many => format!("these {} items", many.len()),
                     };
                     let text = format!("Do you really want to permanently delete {what}?");
@@ -1558,7 +1560,8 @@ fn PropertiesDialog(entry: Entry) -> impl IntoView {
         spawn_local(async move {
             let text = match api::size(&path).await {
                 Ok(r) => format!(
-                    "{} ({} bytes) · {}, {}",
+                    "{}{} ({} bytes) · {}, {}",
+                    if r.partial { "More than " } else { "" },
                     format_size(r.bytes),
                     r.bytes,
                     util::plural(r.files as usize, "file", "files"),
@@ -1573,7 +1576,7 @@ fn PropertiesDialog(entry: Entry) -> impl IntoView {
     }
     let perms = entry.mode.map(|m| util::mode_string(m, entry.is_dir())).unwrap_or_default();
     let modified = entry.modified.map(format_date).unwrap_or_else(|| "Unknown".into());
-    let location = vparent(&entry.path);
+    let location = shown(&vparent(&entry.path));
     view! {
         <div class="dialog props" role="dialog" aria-label="Properties">
             <div class="props-head">

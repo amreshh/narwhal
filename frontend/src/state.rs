@@ -3,7 +3,7 @@
 pub use crate::upload::FileState;
 use crate::{api, util};
 use leptos::{html, prelude::*, task::spawn_local};
-use narwhal_shared::{vname, vparent, Entry, Info, OpReport, TransferOp, TrashItem};
+use narwhal_shared::{shown, vname, vparent, Entry, Info, OpReport, TransferOp, TrashItem};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -739,7 +739,7 @@ impl AppState {
         } else if path == "/" {
             self.info.with_untracked(|i| i.as_ref().map(|i| i.name.clone())).unwrap_or_else(|| "Storage".into())
         } else {
-            vname(path).to_string()
+            shown(vname(path))
         };
         document().set_title(&format!("{name} — Narwhal"));
     }
@@ -1063,7 +1063,7 @@ impl AppState {
             match api::trash_restore(ids).await {
                 Ok(rep) => {
                     let msg = match rep.ids.as_slice() {
-                        [one] => format!("Restored “{}” to {}", vname(one), place_name(&vparent(one))),
+                        [one] => format!("Restored “{}” to {}", shown(vname(one)), place_name(&vparent(one))),
                         _ => format!("Restored {}", util::plural(rep.done as usize, "item", "items")),
                     };
                     st.report(&rep, Some(msg));
@@ -1148,7 +1148,7 @@ impl AppState {
 
     pub fn rename(&self, i: usize, path: String, new_name: String) {
         let new_name = new_name.trim().to_string();
-        if new_name.is_empty() || new_name == vname(&path) {
+        if new_name.is_empty() || new_name == shown(vname(&path)) {
             return;
         }
         let st = *self;
@@ -1311,7 +1311,7 @@ pub fn place_name(dir: &str) -> String {
     if dir == "/" {
         "the root folder".into()
     } else {
-        format!("“{}”", vname(dir))
+        format!("“{}”", shown(vname(dir)))
     }
 }
 

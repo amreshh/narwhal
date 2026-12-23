@@ -1,6 +1,16 @@
-# Narwhal has no login of its own: put authentication in front of it.
-# This example uses ingress-nginx with oauth2-proxy (uncomment the auth-*
-# annotations once oauth2-proxy is running). Any other forward-auth works too.
+# WARNING: this has no login, and neither does Narwhal. Whoever can reach this
+# address can read and change every file. Add a login in front of it (your
+# ingress controller's own, or a proxy such as oauth2-proxy), or keep the
+# address on a private network.
+#
+# It works with any ingress controller. To use it:
+#   1. Set your host name (and the class, if your controller isn't the default).
+#   2. Set up the login, usually with your controller's annotations below.
+#   3. Set your controller's namespace in networkpolicy.yaml.
+#   4. Uncomment ingress.yaml in kustomization.yaml.
+#
+# Large uploads: many controllers limit the size of a request or how long it may
+# take. Raise those limits; how depends on the controller.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -8,17 +18,11 @@ metadata:
   namespace: narwhal
   labels:
     app.kubernetes.io/name: narwhal
-  annotations:
-    # Large uploads: no body limit, stream instead of buffering to disk.
-    nginx.ingress.kubernetes.io/proxy-body-size: "0"
-    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
-    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
-    # nginx.ingress.kubernetes.io/auth-url: "https://$host/oauth2/auth"
-    # nginx.ingress.kubernetes.io/auth-signin: "https://$host/oauth2/start?rd=$escaped_request_uri"
-    # cert-manager.io/cluster-issuer: letsencrypt
+  # annotations:
+  #   cert-manager.io/cluster-issuer: letsencrypt
 spec:
-  ingressClassName: nginx
+  # Without it, the cluster's default ingress class is used.
+  # ingressClassName: traefik
   rules:
     - host: files.example.com
       http:
@@ -30,6 +34,7 @@ spec:
                 name: narwhal
                 port:
                   name: http
+  # Use HTTPS: a login's passwords or cookies must not be sent in the clear.
   # tls:
   #   - hosts: [files.example.com]
   #     secretName: narwhal-tls

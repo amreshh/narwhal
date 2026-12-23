@@ -18,8 +18,8 @@ use axum::{
 use confined::{Dir, Root};
 use error::{ApiError, ApiResult};
 use narwhal_shared::{
-    vjoin, vname, CreateReq, DeleteReq, Entry, Info, Listing, OpReport, Place, RenameReq, SizeReport, TransferReq,
-    TrashItem, TrashReq,
+    shown, vjoin, vname, CreateReq, DeleteReq, Entry, Info, Listing, OpReport, Place, RenameReq, SizeReport,
+    TransferReq, TrashItem, TrashReq,
 };
 use serde::Deserialize;
 use std::{
@@ -201,6 +201,27 @@ async fn serve() {
         tracing::warn!("NARWHAL_STATIC_DIR is inside NARWHAL_ROOT: anyone using the app can change the app itself");
     }
 
+    if cfg.trash && !cfg.read_only && cfg.trash_days > 0 {
+        let c = cfg.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                tick.tick().await;
+                let c = c.clone();
+                if let Ok(rep) = blocking(move || Ok(trash::expire(&c.root, c.trash_days))).await {
+                    if rep.done > 0 || !rep.errors.is_empty() {
+                        tracing::info!(removed = rep.done, errors = ?rep.errors, "emptied old Trash items");
+                    }
+                }
+            }
+        });
+    }
+
+    axum::serve(listener, app(cfg, &static_dir)).with_graceful_shutdown(shutdown_signal()).await.expect("server error");
+}
+
+/// The whole server: the API, and the app in `static_dir`.
+fn app(cfg: AppState, static_dir: &Path) -> Router {
     let api = Router::new()
         .route("/api/info", get(info))
         .route("/api/list", get(list))
@@ -222,28 +243,9 @@ async fn serve() {
         .with_state(cfg.clone());
 
     // The SPA: hashed assets from trunk, index.html as fallback.
-    let spa = Compression::new(ServeDir::new(&static_dir).fallback(ServeFile::new(static_dir.join("index.html"))));
+    let spa = Compression::new(ServeDir::new(static_dir).fallback(ServeFile::new(static_dir.join("index.html"))));
 
-    if cfg.trash && !cfg.read_only && cfg.trash_days > 0 {
-        let c = cfg.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
-            loop {
-                tick.tick().await;
-                let c = c.clone();
-                if let Ok(rep) = blocking(move || Ok(trash::expire(&c.root, c.trash_days))).await {
-                    if rep.done > 0 || !rep.errors.is_empty() {
-                        tracing::info!(removed = rep.done, errors = ?rep.errors, "emptied old Trash items");
-                    }
-                }
-            }
-        });
-    }
-
-    let app =
-        api.fallback_service(spa).layer(middleware::from_fn_with_state(cfg, guard)).layer(TraceLayer::new_for_http());
-
-    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await.expect("server error");
+    api.fallback_service(spa).layer(middleware::from_fn_with_state(cfg, guard)).layer(TraceLayer::new_for_http())
 }
 
 /// Open the listening socket.
@@ -543,7 +545,7 @@ async fn info(State(cfg): State<AppState>) -> ApiResult<Json<Info>> {
 }
 
 async fn list(State(cfg): State<AppState>, Query(q): Query<PathQuery>) -> ApiResult<Json<Listing>> {
-    blocking(move || fsops::list_dir(&cfg.root, &q.path)).await.map(Json)
+    blocking(move || fsops::list_dir(&cfg.root, &q.path, !cfg.read_only)).await.map(Json)
 }
 
 async fn search(State(cfg): State<AppState>, Query(q): Query<SearchQuery>) -> ApiResult<Json<Vec<Entry>>> {
@@ -622,7 +624,7 @@ async fn transfer(State(cfg): State<AppState>, Json(req): Json<TransferReq>) -> 
 /// previews; those responses are sandboxed so uploaded HTML/SVG cannot run
 /// script against this origin.
 async fn download(State(cfg): State<AppState>, Query(q): Query<DownloadQuery>, req: Request) -> ApiResult<Response> {
-    let name = vname(&fsops::normalize_virtual(&q.path)?).to_string();
+    let name = shown(vname(&fsops::normalize_virtual(&q.path)?));
     let path = q.path.clone();
     let (file, _) = blocking(move || fsops::open_file(&cfg.root, &path)).await?;
     // Decided by name, not by the response: a 304 (cache revalidation) has
@@ -697,12 +699,19 @@ async fn upload(State(cfg): State<AppState>, Query(q): Query<UploadQuery>, body:
         return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "The file is larger than the upload limit"));
     }
     let (subdirs, name) = fsops::split_upload_path(&q.rel)?;
-    let vdir = subdirs.iter().fold(fsops::normalize_virtual(&q.path)?, |acc, d| vjoin(&acc, d));
+    let subdirs: Vec<OsString> = subdirs.into_iter().map(OsString::from).collect();
+    let vdir = subdirs.iter().fold(fsops::normalize_virtual(&q.path)?, |acc, d| vjoin(&acc, &fsops::encode_name(d)));
     let base = q.path.clone();
     let dir = Arc::new(blocking(move || fsops::make_dirs(&cfg.root, &base, &subdirs)).await?);
     let d = dir.clone();
-    let (file, tmp) = blocking(move || fsops::create_temp(&d).map_err(ApiError::from)).await?;
-    let mut guard = TempGuard { dir: dir.clone(), name: Some(tmp.clone()) };
+    // The guard is made along with the file: if the client goes away before
+    // this returns, dropping the result deletes the file.
+    let (file, tmp, mut guard) = blocking(move || {
+        let (file, tmp) = fsops::create_temp(&d)?;
+        let guard = TempGuard { dir: d, name: Some(tmp.clone()) };
+        Ok((file, tmp, guard))
+    })
+    .await?;
 
     // A damaged or cut-off upload is worth retrying, so it gets 422.
     let damaged = |m: &str| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, m);
@@ -747,7 +756,7 @@ async fn upload(State(cfg): State<AppState>, Query(q): Query<UploadQuery>, body:
     })
     .await?;
     guard.name = None;
-    Ok(Json(vjoin(&vdir, &final_name.to_string_lossy())))
+    Ok(Json(vjoin(&vdir, &fsops::encode_name(&final_name))))
 }
 
 #[cfg(test)]
@@ -867,5 +876,260 @@ mod tests {
         // printf '\nrun();\n' | openssl dgst -sha256 -binary | base64
         assert_eq!(inline_script_hashes(html), ["'sha256-8Nic6TNoKbU2fN/Yduzc28MgjFgcikm6fSU0x0dR3EU='"]);
         assert!(inline_script_hashes("<p>no scripts</p>").is_empty());
+    }
+
+    // Requests through the whole server.
+
+    use axum::body::{to_bytes, Bytes};
+    use futures_util::{stream, StreamExt};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    /// A server for a folder with `docs/a.txt` in it.
+    struct Server {
+        tmp: tempfile::TempDir,
+        app: Router,
+    }
+
+    struct Reply {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Vec<u8>,
+    }
+
+    impl Reply {
+        fn header(&self, name: &str) -> &str {
+            self.headers.get(name).map_or("", |v| v.to_str().unwrap())
+        }
+
+        /// The path an upload got.
+        fn path(&self) -> String {
+            assert_eq!(self.status, StatusCode::OK, "{}", String::from_utf8_lossy(&self.body));
+            serde_json::from_slice(&self.body).unwrap()
+        }
+    }
+
+    impl Server {
+        fn new() -> Server {
+            Server::with(|_| {})
+        }
+
+        fn with(change: impl FnOnce(&mut Config)) -> Server {
+            let tmp = tempfile::tempdir().unwrap();
+            fs::create_dir(tmp.path().join("docs")).unwrap();
+            fs::write(tmp.path().join("docs/a.txt"), b"hello").unwrap();
+            let mut cfg = Config {
+                root: Root::open(tmp.path(), trash::DIR).unwrap(),
+                root_name: "Storage".into(),
+                read_only: false,
+                trash: true,
+                trash_days: 30,
+                places: Vec::new(),
+                upload_parallel: 3,
+                max_upload: 0,
+                allowed_hosts: Vec::new(),
+                app_csp: HeaderValue::from_static("default-src 'self'"),
+                version: None,
+                commit: None,
+            };
+            change(&mut cfg);
+            let app = app(Arc::new(cfg), Path::new("/nonexistent"));
+            Server { tmp, app }
+        }
+
+        fn request(&self, req: Request) -> impl std::future::Future<Output = Reply> {
+            let app = self.app.clone();
+            async move {
+                let (head, body) = app.oneshot(req).await.unwrap().into_parts();
+                let body = to_bytes(body, usize::MAX).await.unwrap().to_vec();
+                Reply { status: head.status, headers: head.headers, body }
+            }
+        }
+
+        async fn get(&self, uri: &str, headers: &[(&str, &str)]) -> Reply {
+            let req = headers.iter().fold(Request::get(uri), |r, (k, v)| r.header(*k, *v));
+            self.request(req.body(Body::empty()).unwrap()).await
+        }
+
+        /// Upload `body` to /docs, announced as `size` bytes of `announced`.
+        fn put(&self, rel: &str, announced: &[u8], body: Body) -> impl std::future::Future<Output = Reply> {
+            let (size, sha256) = (announced.len(), fsops::hex(&Sha256::digest(announced)));
+            let uri = format!("/api/upload?path=/docs&rel={rel}&size={size}&sha256={sha256}");
+            self.request(Request::put(uri).body(body).unwrap())
+        }
+
+        fn read(&self, path: &str) -> Vec<u8> {
+            fs::read(self.tmp.path().join(path)).unwrap()
+        }
+
+        /// Everything in /docs, also what listings hide.
+        fn docs(&self) -> Vec<String> {
+            let entries = fs::read_dir(self.tmp.path().join("docs")).unwrap();
+            let mut names: Vec<_> = entries.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_arrive_and_never_replace() {
+        let s = Server::new();
+        assert_eq!(s.put("new.txt", b"data", "data".into()).await.path(), "/docs/new.txt");
+        assert_eq!(s.read("docs/new.txt"), b"data");
+        assert_eq!(s.put("empty", b"", Body::empty()).await.path(), "/docs/empty");
+        assert_eq!(s.put("sub/deep/x.txt", b"x", "x".into()).await.path(), "/docs/sub/deep/x.txt");
+        assert_eq!(s.put("a.txt", b"other", "other".into()).await.path(), "/docs/a (1).txt");
+        assert_eq!(s.read("docs/a.txt"), b"hello");
+        // The path that comes back leads to the file, whatever its name.
+        let odd = s.put("%F4%8F%BB%A9.txt", b"odd", "odd".into()).await.path();
+        let uri = format!(
+            "/api/download?path={}",
+            percent_encoding::utf8_percent_encode(&odd, percent_encoding::NON_ALPHANUMERIC)
+        );
+        assert_eq!(s.get(&uri, &[]).await.body, b"odd");
+    }
+
+    #[tokio::test]
+    async fn damaged_uploads_leave_nothing_behind() {
+        let s = Server::new();
+        let cut_off = || {
+            let start = stream::iter([Ok(Bytes::from("da")), Err(std::io::Error::other("connection lost"))]);
+            Body::from_stream(start)
+        };
+        for (what, body) in [
+            ("another checksum", Body::from("dada")),
+            ("too short", "dat".into()),
+            ("too long", "data!".into()),
+            ("cut off", cut_off()),
+        ] {
+            let r = s.put("new.txt", b"data", body).await;
+            assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{what}");
+            assert_eq!(s.docs(), ["a.txt"], "{what}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_upload_ends() {
+        let s = Server::new();
+        let body = stream::iter([Ok::<_, std::io::Error>(Bytes::from("da"))]).chain(stream::pending());
+        let r = s.put("new.txt", b"data", Body::from_stream(body)).await;
+        assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(s.docs(), ["a.txt"]);
+    }
+
+    #[tokio::test]
+    async fn an_upload_whose_client_went_away_leaves_nothing_behind() {
+        let s = Server::new();
+        // At once, also before the request learns that its temp file exists,
+        // and a moment later, when data is arriving.
+        for wait in [0, 0, 0, 0, 0, 0, 0, 0, 1, 5] {
+            let body = stream::iter([Ok::<_, std::io::Error>(Bytes::from("da"))]).chain(stream::pending());
+            let upload = tokio::spawn(s.put("new.txt", b"data", Body::from_stream(body)));
+            while s.docs().len() == 1 {
+                tokio::task::yield_now().await;
+            }
+            if wait > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            }
+            // The server drops the request when the connection closes.
+            upload.abort();
+            assert!(upload.await.is_err_and(|e| e.is_cancelled()));
+            // The file system's threads may still be finishing.
+            let gone = async {
+                while s.docs() != ["a.txt"] {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            };
+            let gone = tokio::time::timeout(std::time::Duration::from_secs(5), gone).await;
+            assert!(gone.is_ok(), "left behind after {wait} ms: {:?}", s.docs());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retried_upload_that_did_arrive_is_not_doubled() {
+        let s = Server::new();
+        assert_eq!(s.put("a.txt&retry=true", b"hello", "hello".into()).await.path(), "/docs/a.txt");
+        assert_eq!(s.docs(), ["a.txt"]);
+        // Other content is another file, and without `retry` so is the same.
+        assert_eq!(s.put("a.txt&retry=true", b"other", "other".into()).await.path(), "/docs/a (1).txt");
+        assert_eq!(s.put("a.txt", b"hello", "hello".into()).await.path(), "/docs/a (2).txt");
+        assert_eq!(s.docs(), ["a (1).txt", "a (2).txt", "a.txt"]);
+    }
+
+    #[tokio::test]
+    async fn uploads_that_are_not_allowed() {
+        let s = Server::with(|c| c.max_upload = 4);
+        assert_eq!(s.put("big", b"12345", "12345".into()).await.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(s.put("fits", b"1234", "1234".into()).await.path(), "/docs/fits");
+        assert_eq!(s.put("../out", b"x", "x".into()).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(s.put("a.txt/x", b"x", "x".into()).await.status, StatusCode::CONFLICT);
+        let bad_sum = Request::put("/api/upload?path=/docs&rel=x&size=1&sha256=abc").body("x".into()).unwrap();
+        assert_eq!(s.request(bad_sum).await.status, StatusCode::BAD_REQUEST);
+        let sha = fsops::hex(&Sha256::digest(b"x"));
+        let foreign = Request::put(format!("/api/upload?path=/docs&rel=x&size=1&sha256={sha}"))
+            .header("sec-fetch-site", "cross-site")
+            .body("x".into())
+            .unwrap();
+        assert_eq!(s.request(foreign).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(s.docs(), ["a.txt", "fits"]);
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_changes_nothing() {
+        let s = Server::with(|c| c.read_only = true);
+        let stale = s.tmp.path().join("docs/.narwhal-upload-1-1.part");
+        fs::write(&stale, b"x").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+        fs::File::options().write(true).open(&stale).unwrap().set_modified(old).unwrap();
+
+        assert_eq!(s.put("sub/new.txt", b"x", "x".into()).await.status, StatusCode::FORBIDDEN);
+        let list = s.get("/api/list?path=/docs", &[]).await;
+        let list: Listing = serde_json::from_slice(&list.body).unwrap();
+        assert_eq!(list.entries.len(), 1, "the leftover is hidden");
+        assert_eq!(s.docs(), [".narwhal-upload-1-1.part", "a.txt"], "but not removed");
+        assert_eq!(s.get("/api/download?path=/docs/a.txt", &[]).await.body, b"hello");
+    }
+
+    #[tokio::test]
+    async fn downloads() {
+        let s = Server::new();
+        let r = s.get("/api/download?path=/docs/a.txt", &[]).await;
+        assert_eq!((r.status, r.body.as_slice()), (StatusCode::OK, &b"hello"[..]));
+        assert_eq!(r.header("content-type"), "text/plain");
+        assert_eq!(r.header("content-disposition"), "attachment; filename*=UTF-8''a%2Etxt");
+
+        let part = s.get("/api/download?path=/docs/a.txt", &[("range", "bytes=1-3")]).await;
+        assert_eq!((part.status, part.body.as_slice()), (StatusCode::PARTIAL_CONTENT, &b"ell"[..]));
+        assert_eq!(part.header("content-range"), "bytes 1-3/5");
+
+        let same = [("if-modified-since", r.header("last-modified"))];
+        let r = s.get("/api/download?path=/docs/a.txt", &same).await;
+        assert_eq!((r.status, r.body.len()), (StatusCode::NOT_MODIFIED, 0));
+        assert_eq!(r.header("content-security-policy"), "sandbox", "applies to the cached copy");
+
+        for (path, status) in [("/docs", 400), ("/docs/none", 404), ("/../etc/passwd", 403)] {
+            assert_eq!(s.get(&format!("/api/download?path={path}"), &[]).await.status.as_u16(), status, "{path}");
+        }
+    }
+
+    /// An uploaded page must not run scripts as the app.
+    #[tokio::test]
+    async fn previews_are_sandboxed() {
+        let s = Server::new();
+        for name in ["x.html", "x.svg", "x.pdf", "x.PDF", "x.pdf.html"] {
+            fs::write(s.tmp.path().join("docs").join(name), b"<script>alert(1)</script>").unwrap();
+            for inline in [true, false] {
+                let r = s.get(&format!("/api/download?path=/docs/{name}&inline={inline}"), &[]).await;
+                assert_eq!(r.status, StatusCode::OK);
+                assert_eq!(r.header("x-content-type-options"), "nosniff");
+                assert!(r.header("content-disposition").starts_with(if inline { "inline" } else { "attachment" }));
+                // Only the app may frame a PDF; nothing may frame the rest.
+                let pdf = inline && name.to_lowercase().ends_with(".pdf");
+                let expected = if pdf { ("frame-ancestors 'self'", "SAMEORIGIN") } else { ("sandbox", "DENY") };
+                let sent = (r.header("content-security-policy"), r.header("x-frame-options"));
+                assert_eq!(sent, expected, "{name} inline={inline}");
+                assert!(!pdf || r.header("content-type") == "application/pdf");
+            }
+        }
     }
 }
