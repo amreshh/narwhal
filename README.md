@@ -131,9 +131,17 @@ The build stage needs network access to crates.io and GitHub (Trunk downloads
 1. The manifests run a release from GHCR: to upgrade, bump its version in
    `deploy/deployment.yaml`. To run your own build, push it and set its name in
    `deploy/kustomization.yaml`.
-2. Set your hostname in `deploy/ingress.yaml` and **enable authentication**
-   (see [Security](#security)).
-3. `kubectl apply -k deploy`
+2. `kubectl apply -k deploy`. Narwhal has no login, so this doesn't put it on
+   the network yet. To try it on your machine at http://localhost:8080:
+   `kubectl -n narwhal port-forward service/narwhal 8080:80`
+3. To reach it from outside the cluster, follow the steps in
+   `deploy/ingress.yaml`: set your hostname, create a password, and uncomment
+   the file in `deploy/kustomization.yaml`. The example is for Traefik; see
+   [Security](#security) for others.
+
+`deploy/networkpolicy.yaml` lets only pods in the ingress controller's namespace
+connect (`traefik`; change it if yours is another), so that others in the cluster
+can't go around its login. It needs a network plugin that enforces network policies.
 
 To browse an existing volume instead of creating a new one, remove `pvc.yaml`
 from the kustomization and set `claimName` in `deployment.yaml`.
@@ -169,8 +177,9 @@ shows both; a build without them is a development build.
 ## Security
 
 - **There is no built-in login.** Anyone who can reach the Service can read and
-  modify the volume. Put it behind your ingress's authentication (the ingress
-  manifest has commented annotations for oauth2-proxy) or set `NARWHAL_READ_ONLY=true`.
+  modify the volume. Put it behind your ingress's authentication: the example in
+  `deploy/ingress.yaml` asks for a password, and can use single sign-on instead
+  (oauth2-proxy, Authelia…). `NARWHAL_READ_ONLY=true` stops changes, not reading.
 - Write requests from other sites are refused (checked with the browser's
   `Sec-Fetch-Site` / `Origin` headers), so a malicious page cannot upload or
   delete with your login. Set `NARWHAL_ALLOWED_HOSTS` to your hostname to also
@@ -187,18 +196,23 @@ shows both; a build without them is a development build.
   PDF scripts themselves); only the app itself may embed them, for the preview.
 - Uploads are written to a hidden temp file and renamed into place; name clashes
   get ` (1)`, ` (2)`… suffixes rather than overwriting. Uploads, copies, moves and
-  renames never replace an existing file.
+  renames never replace an existing file. This also holds on network storage and with
+  several replicas, as long as the filesystem has hard links (NFS and CephFS do).
+- Copies are made under a hidden temp name too, so a copy that fails, or is cut off by
+  a restart, never looks like a finished one. Leftovers are removed after a day.
 
 ## API
 
-All endpoints take and return JSON; paths are virtual (`/` = the root).
+All endpoints take and return JSON; paths are virtual (`/` = the root). Names that
+aren't valid UTF-8 have private-use characters in their `path` (U+10FE80–U+10FEFF for
+the bytes 80–FF): send paths back as you got them. `name` is only for display.
 
 | Method | Path | Body / query |
 |---|---|---|
 | GET | `/api/info` | volume name, read-only flag, disk usage, places |
 | GET | `/api/list?path=` | folder listing |
 | GET | `/api/search?path=&q=` | recursive name search (max 500 results) |
-| GET | `/api/size?path=` | recursive size |
+| GET | `/api/size?path=` | recursive size; `partial` if there are too many entries (over 500,000) to count all |
 | GET | `/api/download?path=[&inline=true]` | file download (supports Range) |
 | PUT | `/api/upload?path=&rel=&size=&sha256=[&retry=true]` | one file as the raw body; `rel` may include folders (created as needed); kept only if size and SHA-256 match |
 | POST | `/api/mkdir`, `/api/touch` | `{ "path": parent, "name": … }` |
@@ -236,7 +250,8 @@ frontend/   Leptos CSR app built with Trunk        → frontend/dist
               (src/columns.rs is the column view)
 office/     reads office documents for the previews (used by the frontend)
 fuzz/       fuzz targets for the document readers
-deploy/     Kustomize manifests (namespace, PVC, Deployment, Service, Ingress)
+deploy/     Kustomize manifests (namespace, PVC, Deployment, Service, NetworkPolicy;
+              an Ingress to fill in)
 Dockerfile  multi-stage build → scratch runtime image
 ```
 
@@ -277,7 +292,7 @@ For UI work with live reload, run the server as above and in another terminal
 
 ```sh
 # tests: path traversal, symlink escape and races, copy/move/rename/delete,
-# Trash, search, naming, document formats, text encodings
+# uploads and downloads, Trash, search, naming, document formats, text encodings
 cargo test -p narwhal-server -p narwhal-shared -p narwhal-office -p narwhal-frontend
 
 # the document readers on your own files

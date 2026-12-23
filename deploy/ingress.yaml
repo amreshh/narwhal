@@ -1,6 +1,34 @@
 # Narwhal has no login of its own: put authentication in front of it.
-# This example uses ingress-nginx with oauth2-proxy (uncomment the auth-*
-# annotations once oauth2-proxy is running). Any other forward-auth works too.
+#
+# This example uses Traefik and a password. To use it:
+#   1. Set your host name (twice, below).
+#   2. Create the users, with htpasswd from apache2-utils or httpd-tools:
+#        htpasswd -nB alice > users
+#        kubectl -n narwhal create secret generic narwhal-users --from-file=users
+#      Until this secret exists, Traefik doesn't serve Narwhal at all.
+#   3. Set the namespace Traefik runs in, in networkpolicy.yaml.
+#   4. Uncomment ingress.yaml in kustomization.yaml.
+#
+# For single sign-on, replace basicAuth with a forwardAuth middleware (to
+# oauth2-proxy, Authelia, Authentik...). With another ingress controller, keep
+# the Ingress and use that controller's own way to ask for a login.
+#
+# Large uploads: Traefik ends any request that takes longer than 60 seconds to
+# arrive. Raise that in Traefik's own settings, for example:
+#   --entryPoints.websecure.transport.respondingTimeouts.readTimeout=1h
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: narwhal-login
+  namespace: narwhal
+  labels:
+    app.kubernetes.io/name: narwhal
+spec:
+  basicAuth:
+    secret: narwhal-users
+    # Narwhal has no use for the password.
+    removeHeader: true
+---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -9,16 +37,13 @@ metadata:
   labels:
     app.kubernetes.io/name: narwhal
   annotations:
-    # Large uploads: no body limit, stream instead of buffering to disk.
-    nginx.ingress.kubernetes.io/proxy-body-size: "0"
-    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
-    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
-    # nginx.ingress.kubernetes.io/auth-url: "https://$host/oauth2/auth"
-    # nginx.ingress.kubernetes.io/auth-signin: "https://$host/oauth2/start?rd=$escaped_request_uri"
+    # <namespace>-<name>@kubernetescrd
+    traefik.ingress.kubernetes.io/router.middlewares: narwhal-narwhal-login@kubernetescrd
+    # Only over HTTPS, so that passwords are never sent in the clear.
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
     # cert-manager.io/cluster-issuer: letsencrypt
 spec:
-  ingressClassName: nginx
+  ingressClassName: traefik
   rules:
     - host: files.example.com
       http:
@@ -30,6 +55,8 @@ spec:
                 name: narwhal
                 port:
                   name: http
-  # tls:
-  #   - hosts: [files.example.com]
-  #     secretName: narwhal-tls
+  tls:
+    # Without this secret (cert-manager can create it), Traefik uses a
+    # self-signed certificate.
+    - hosts: [files.example.com]
+      secretName: narwhal-tls

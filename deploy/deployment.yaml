@@ -8,7 +8,9 @@ metadata:
 spec:
   # One replica: a ReadWriteOnce volume can only be mounted by one node.
   # With a ReadWriteMany volume (NFS, CephFS, EFS…) you can scale out and
-  # switch the strategy to RollingUpdate.
+  # switch the strategy to RollingUpdate. The volume needs hard links (those
+  # have them; SMB often doesn't): they keep two uploads of the same name on
+  # different replicas from replacing each other.
   replicas: 1
   strategy:
     type: Recreate
@@ -48,7 +50,7 @@ spec:
             # Set to "true" to disable every write operation.
             - name: NARWHAL_READ_ONLY
               value: "false"
-            # 0 = unlimited. Keep in sync with the ingress body-size limit.
+            # 0 = unlimited. Your ingress may have a limit of its own.
             - name: NARWHAL_MAX_UPLOAD_MB
               value: "0"
             # Optional fixed sidebar entries, e.g. "Documents=/docs,Media=/media".

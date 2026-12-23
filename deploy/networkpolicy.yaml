@@ -1,0 +1,25 @@
+# Only the ingress controller may connect to Narwhal. Without this, every pod in
+# the cluster could use the Service directly, past the ingress's login.
+#
+# The cluster's network plugin has to enforce network policies (Calico and
+# Cilium do, Flannel alone doesn't). `kubectl port-forward` keeps working.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: narwhal
+  namespace: narwhal
+  labels:
+    app.kubernetes.io/name: narwhal
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: narwhal
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        # The namespace your ingress controller runs in (kube-system on k3s).
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - port: http
