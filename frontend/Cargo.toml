@@ -21,6 +21,8 @@ futures = { version = "0.3", default-features = false, features = ["std", "async
 [dependencies.web-sys]
 version = "0.3"
 features = [
+  "AbortController",
+  "AbortSignal",
   "Blob",
   "Clipboard",
   "CssStyleDeclaration",

@@ -423,6 +423,29 @@ mod tests {
     }
 
     #[test]
+    fn trash_is_unreachable_through_a_link_back_to_the_root() {
+        use narwhal_shared::{RenameReq, TransferOp, TransferReq};
+        let (_t, path, root) = setup();
+        trash(&root, &["/docs/a.txt".into()]);
+        std::os::unix::fs::symlink("..", path.join("docs/up")).unwrap();
+        let through = format!("/docs/up/{DIR}");
+        let paths = vec![through.clone()];
+        assert_eq!(fsops::delete(&root, &paths).errors.len(), 1);
+        assert_eq!(trash(&root, &paths).errors.len(), 1);
+        for op in [TransferOp::Copy, TransferOp::Move] {
+            let req = TransferReq { paths: paths.clone(), dest: "/docs/sub".into(), op };
+            assert_eq!(fsops::transfer(&root, &req).unwrap().errors.len(), 1, "{op:?}");
+        }
+        assert!(fsops::rename(&root, &RenameReq { path: through.clone(), new_name: "x".into() }).is_err());
+        assert!(fsops::size_of(&root, &through, &false.into()).is_err());
+        assert!(fsops::make_dirs(&root, "/docs/up", &[DIR.into(), "files".into()]).is_err());
+        assert_eq!((count(&root), list(&root).unwrap().len()), (1, 1));
+        assert!(!path.join("docs/sub").join(DIR).exists());
+        // Only the root's own entry is special.
+        assert_eq!(fsops::delete(&root, &["/docs/up/docs/sub/b.txt".into()]).done, 1);
+    }
+
+    #[test]
     fn a_trash_folder_that_is_a_symlink_is_never_used() {
         let (_t, path, root) = setup();
         let outside = tempfile::tempdir().unwrap();

@@ -2,6 +2,7 @@
 
 pub use crate::upload::FileState;
 use crate::{api, util};
+use futures::future::{abortable, AbortHandle};
 use leptos::{html, prelude::*, task::spawn_local};
 use narwhal_shared::{shown, vname, vparent, Entry, Info, OpReport, TransferOp, TrashItem};
 use serde::{Deserialize, Serialize};
@@ -241,6 +242,8 @@ pub struct Pane {
     /// The folder whose listing is currently in `entries`.
     pub loaded: RwSignal<String>,
     load_seq: RwSignal<u32>,
+    /// Ends the search that is running, if any.
+    searching: StoredValue<Option<AbortHandle>>,
 }
 
 impl Pane {
@@ -261,6 +264,15 @@ impl Pane {
             editing_location: RwSignal::new(false),
             loaded: RwSignal::new(String::new()),
             load_seq: RwSignal::new(0),
+            searching: StoredValue::new(None),
+        }
+    }
+
+    /// End the search that is running, if any, also on the server.
+    fn stop_search(&self) {
+        if let Some(search) = self.searching.try_update_value(Option::take).flatten() {
+            search.abort();
+            self.loading.set(false);
         }
     }
 }
@@ -588,6 +600,7 @@ impl AppState {
     /// Show `path` in pane `i` without touching history.
     pub fn enter(&self, i: usize, path: String) {
         let p = self.panes[i];
+        p.stop_search();
         p.path.set(path);
         p.selected.set(HashSet::new());
         p.anchor.set(None);
@@ -1267,6 +1280,7 @@ impl AppState {
             return;
         }
         let p = self.panes[i];
+        p.stop_search();
         let q = p.search.get_untracked().unwrap_or_default();
         if q.trim().is_empty() {
             p.results.set(None);
@@ -1275,8 +1289,12 @@ impl AppState {
         let path = p.path.get_untracked();
         let st = *self;
         p.loading.set(true);
+        let (search, handle) = abortable(async move { api::search(&path, &q).await });
+        p.searching.set_value(Some(handle));
         spawn_local(async move {
-            match api::search(&path, &q).await {
+            let Ok(res) = search.await else { return }; // Stopped.
+            p.searching.set_value(None);
+            match res {
                 Ok(r) => {
                     p.selected.set(HashSet::new());
                     p.results.set(Some(r));
@@ -1289,6 +1307,7 @@ impl AppState {
 
     pub fn close_search(&self, i: usize) {
         let p = self.panes[i];
+        p.stop_search();
         p.search.set(None);
         if p.results.with_untracked(|r| r.is_some()) {
             p.results.set(None);

@@ -9,6 +9,7 @@ use crate::{
     state::*,
     util::{self, format_date, format_size, size_text, type_label},
 };
+use futures::future::abortable;
 use leptos::{ev, html, prelude::*, task::spawn_local};
 use narwhal_shared::{shown, vname, vparent, Entry};
 use wasm_bindgen::JsCast;
@@ -1557,8 +1558,12 @@ fn PropertiesDialog(entry: Entry) -> impl IntoView {
     let size = RwSignal::new(None::<String>);
     if entry.is_dir() {
         let path = entry.path.clone();
+        let (request, handle) = abortable(async move { api::size(&path).await });
+        // Closing the dialog also ends the count on the server.
+        on_cleanup(move || handle.abort());
         spawn_local(async move {
-            let text = match api::size(&path).await {
+            let Ok(res) = request.await else { return };
+            let text = match res {
                 Ok(r) => format!(
                     "{}{} ({} bytes) · {}, {}",
                     if r.partial { "More than " } else { "" },

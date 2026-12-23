@@ -10,7 +10,7 @@ use narwhal_shared::{
 use serde::{de::DeserializeOwned, Serialize};
 use std::{cell::Cell, rc::Rc};
 use wasm_bindgen::{prelude::*, JsCast};
-use web_sys::{ProgressEvent, XmlHttpRequest};
+use web_sys::{AbortController, ProgressEvent, XmlHttpRequest};
 
 pub type ApiResult<T> = Result<T, String>;
 
@@ -39,6 +39,20 @@ async fn get<T: DeserializeOwned>(url: &str) -> ApiResult<T> {
     parse(resp).await
 }
 
+/// `get` for what can take the server long. When this future is dropped, so
+/// is the request, and the server stops working on it.
+async fn get_abortable<T: DeserializeOwned>(url: &str) -> ApiResult<T> {
+    struct AbortOnDrop(AbortController);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort(); // Does nothing once the answer is in.
+        }
+    }
+    let request = AbortOnDrop(AbortController::new().map_err(js_err)?);
+    let resp = Request::get(url).abort_signal(Some(&request.0.signal())).send().await.map_err(|e| e.to_string())?;
+    parse(resp).await
+}
+
 async fn post<B: Serialize, T: DeserializeOwned>(url: &str, body: &B) -> ApiResult<T> {
     let resp = Request::post(url).json(body).map_err(|e| e.to_string())?.send().await.map_err(|e| e.to_string())?;
     parse(resp).await
@@ -53,11 +67,11 @@ pub async fn list(path: &str) -> ApiResult<Listing> {
 }
 
 pub async fn search(path: &str, q: &str) -> ApiResult<Vec<Entry>> {
-    get(&format!("api/search?path={}&q={}", enc(path), enc(q))).await
+    get_abortable(&format!("api/search?path={}&q={}", enc(path), enc(q))).await
 }
 
 pub async fn size(path: &str) -> ApiResult<SizeReport> {
-    get(&format!("api/size?path={}", enc(path))).await
+    get_abortable(&format!("api/size?path={}", enc(path))).await
 }
 
 pub async fn mkdir(dir: &str, name: &str) -> ApiResult<String> {
@@ -144,6 +158,14 @@ pub enum SendError {
 /// How long an upload may go without progress before it is given up on.
 const STALL_MS: f64 = 60_000.0;
 
+/// How long the server may take to answer once all of a file is sent. It
+/// still writes the file to disk, compares it with an earlier attempt's, and
+/// may get it from a proxy that collects uploads first: 10 minutes, and more
+/// for a large file (as if that went at 10 MB/s).
+fn answer_ms(size: f64) -> f64 {
+    600_000.0 + size / 10_000.0
+}
+
 /// Upload one file to `dir` (as `rel`, which may include folders) with its
 /// SHA-256; the server keeps it only if it arrives intact. Uses XHR for
 /// upload progress (fetch has none). `on_progress` gets the bytes sent;
@@ -174,20 +196,20 @@ pub async fn upload_file(
 
     // Watchdog: a connection can hang without failing. Abort if nothing
     // moves for a while; it is retried like any broken connection.
-    let last = Rc::new(Cell::new(js_sys::Date::now()));
+    let deadline = Rc::new(Cell::new(js_sys::Date::now() + STALL_MS));
     let stalled = Rc::new(Cell::new(false));
     let progress = {
-        let last = last.clone();
+        let deadline = deadline.clone();
         Closure::<dyn FnMut(ProgressEvent)>::new(move |e: ProgressEvent| {
-            last.set(js_sys::Date::now());
+            deadline.set(js_sys::Date::now() + STALL_MS);
             on_progress(e.loaded());
         })
     };
-    // Once everything is sent the server still checks and syncs the file,
-    // which can take a moment without progress events.
+    // Once everything is sent there are no more progress events.
     let sent = {
-        let last = last.clone();
-        Closure::<dyn FnMut()>::new(move || last.set(f64::INFINITY))
+        let deadline = deadline.clone();
+        let wait = answer_ms(file.size());
+        Closure::<dyn FnMut()>::new(move || deadline.set(js_sys::Date::now() + wait))
     };
     let up = xhr.upload().map_err(fatal)?;
     up.set_onprogress(Some(progress.as_ref().unchecked_ref()));
@@ -196,7 +218,7 @@ pub async fn upload_file(
         let (xhr, stalled) = (xhr.clone(), stalled.clone());
         leptos::prelude::set_interval_with_handle(
             move || {
-                if js_sys::Date::now() - last.get() > STALL_MS {
+                if js_sys::Date::now() > deadline.get() {
                     stalled.set(true);
                     let _ = xhr.abort();
                 }

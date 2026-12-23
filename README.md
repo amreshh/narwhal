@@ -128,8 +128,9 @@ The build stage needs network access to crates.io and GitHub (Trunk downloads
 
 ## Run it in Kubernetes
 
-1. The manifests run a release from GHCR: to upgrade, bump its version in
-   `deploy/deployment.yaml`. To run your own build, push it and set its name in
+1. The manifests are an example and run `:latest`, the newest `dev` build. For a
+   deployment you rely on, pin a [release](https://github.com/amreshh/narwhal/releases)
+   in `deploy/deployment.yaml`. To run your own build, push it and set its name in
    `deploy/kustomization.yaml`.
 2. `kubectl apply -k deploy`. Narwhal has no login, so this doesn't put it on
    the network yet. To try it on your machine at http://localhost:8080:
@@ -198,6 +199,10 @@ shows both; a build without them is a development build.
   several replicas, as long as the filesystem has hard links (NFS and CephFS do).
 - Copies are made under a hidden temp name too, so a copy that fails, or is cut off by
   a restart, never looks like a finished one. Leftovers are removed after a day.
+- Uploads are on disk before the server confirms them. So is the copy when something
+  moves to another volume, before the original is deleted.
+- The Trash is only reachable through its own API, also when a symlink in a folder
+  leads back to the root.
 
 ## API
 
