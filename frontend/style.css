@@ -217,6 +217,7 @@ kbd { font-family: var(--mono); font-size: 12px; }
 .bar input { flex: 1; border-color: var(--border); }
 .bar input:focus { border-color: var(--accent); }
 .hint { color: var(--muted); white-space: nowrap; font-size: 12px; }
+.rows.trash .partial { margin-left: 8px; color: var(--danger); font-size: 11px; white-space: nowrap; }
 .hint.partial { color: var(--danger); cursor: help; }
 
 .loadbar { height: 2px; flex: none; }

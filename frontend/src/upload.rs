@@ -23,6 +23,9 @@ const ATTEMPTS: u32 = 5;
 const BACKOFF: [i32; 4] = [1, 3, 6, 12];
 /// How long to wait for a lost network connection to come back.
 const OFFLINE_WAIT_MS: f64 = 30.0 * 60.0 * 1000.0;
+/// Files from this size on are checked with the server before they're hashed
+/// and sent. Smaller ones are sent as fast as asked about.
+const CHECK_FROM: f64 = 8.0 * 1024.0 * 1024.0;
 /// Bytes hashed per step (the page stays responsive in between).
 const HASH_CHUNK: f64 = 8.0 * 1024.0 * 1024.0;
 
@@ -312,12 +315,26 @@ async fn send_with_retries(st: AppState, n: usize, job: &Job) -> Result<String, 
         return Err(Stop::Failed(format!("The file is larger than the upload limit ({})", util::format_size(limit))));
     }
     set_state(st, n, FileState::Checking);
+    if file.size() >= CHECK_FROM {
+        if let Err(api::SendError::Fatal(msg)) = api::check_upload(dest, rel, file.size(), None).await {
+            return Err(Stop::Failed(msg));
+        }
+    }
     let mut sha = sha256(file, cancel).await?;
     for attempt in 1..=ATTEMPTS {
+        if attempt > 1 {
+            // It may have arrived (only the answer got lost), or the disk may
+            // have become full.
+            match api::check_upload(dest, rel, file.size(), Some(&sha)).await {
+                Ok(Some(path)) => return Ok(path),
+                Err(api::SendError::Fatal(msg)) => return Err(Stop::Failed(msg)),
+                _ => {}
+            }
+        }
         set_state(st, n, FileState::Sending);
         set_loaded(st, n, 0.0);
-        // After a failed attempt the file may have arrived anyway (only
-        // the answer got lost); the server then reuses it.
+        // Should an earlier attempt have arrived after all, the server
+        // reuses that file.
         let res = api::upload_file(dest, rel, file, &sha, attempt > 1, cancel, move |b| set_loaded(st, n, b)).await;
         let (msg, damaged) = match res {
             Ok(path) => return Ok(path),

@@ -205,7 +205,11 @@ fn TrashRow(idx: usize, pos: usize, item: TrashItem) -> impl IntoView {
             class:dim={e.hidden}
             aria-selected=move || if selected() { "true" } else { "false" }
             data-pos=pos.to_string()
-            title=format!("{} — double-click to restore", shown(&e.path))
+            title={if item.partial {
+                format!("{}: deleting it was cut off, so only a part is left. It can't be restored.", shown(&e.path))
+            } else {
+                format!("{} — double-click to restore", shown(&e.path))
+            }}
             on:click=on_click
             on:dblclick=on_dbl
             on:contextmenu=on_menu
@@ -215,6 +219,7 @@ fn TrashRow(idx: usize, pos: usize, item: TrashItem) -> impl IntoView {
             </div>
             <div class="label">
                 <span class="name">{e.name.clone()}</span>
+                {item.partial.then(|| view! { <span class="partial">"partly deleted"</span> })}
             </div>
             <span class="col where" title=shown(&origin)>
                 {origin_label}

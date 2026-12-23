@@ -247,40 +247,46 @@ impl Dir {
     /// with everything in it. Iterative, so deep trees cannot overflow the
     /// stack; it keeps one folder per level open.
     pub fn remove(&self, name: &OsStr) -> io::Result<()> {
-        self.remove_while(name, &|| Ok(()))
+        self.remove_while(name, &|| Ok(()), &|| ())
     }
 
-    /// `remove`, calling `each` before every file and folder it removes. An
-    /// error from that ends it: what is removed by then stays removed.
-    pub fn remove_while(&self, name: &OsStr, each: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+    /// `remove`, calling `before` and `after` for every file and folder it
+    /// removes. An error from `before` ends it: what is removed by then stays
+    /// removed.
+    pub fn remove_while(&self, name: &OsStr, before: &dyn Fn() -> io::Result<()>, after: &dyn Fn()) -> io::Result<()> {
+        let each = |remove: &dyn Fn() -> io::Result<()>| {
+            before()?;
+            remove()?;
+            after();
+            Ok(())
+        };
         if !self.lstat(name)?.is_dir() {
-            each()?;
-            return self.unlink(name);
+            return each(&|| self.unlink(name));
         }
         struct Level {
             dir: Dir,
             name: OsString,
             subdirs: Vec<OsString>,
         }
+        type Each<'a> = &'a dyn Fn(&dyn Fn() -> io::Result<()>) -> io::Result<()>;
         // Remove the files in a folder; return it with its sub-folders.
-        fn enter(dir: Dir, name: OsString, each: &dyn Fn() -> io::Result<()>) -> io::Result<Level> {
+        fn enter(dir: Dir, name: OsString, each: Each) -> io::Result<Level> {
             let mut subdirs = Vec::new();
             for (child, kind) in dir.entries()? {
                 if kind == FileType::Directory {
                     subdirs.push(child);
                 } else {
-                    each()?;
-                    ignore_missing(dir.unlink(&child))?;
+                    each(&|| ignore_missing(dir.unlink(&child)))?;
                 }
             }
             Ok(Level { dir, name, subdirs })
         }
-        let mut levels = vec![enter(self.open_dir(name)?, name.to_owned(), each)?];
+        let mut levels = vec![enter(self.open_dir(name)?, name.to_owned(), &each)?];
         while let Some(top) = levels.last_mut() {
             if let Some(sub) = top.subdirs.pop() {
                 match top.dir.open_dir(&sub) {
                     Ok(dir) => {
-                        let level = enter(dir, sub, each)?;
+                        let level = enter(dir, sub, &each)?;
                         levels.push(level);
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -289,8 +295,7 @@ impl Dir {
             } else {
                 let done = levels.pop().expect("a level is open");
                 let parent = levels.last().map_or(self, |l| &l.dir);
-                each()?;
-                ignore_missing(parent.rmdir(&done.name))?;
+                each(&|| ignore_missing(parent.rmdir(&done.name)))?;
             }
         }
         Ok(())

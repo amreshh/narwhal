@@ -206,6 +206,22 @@ pub fn make_dirs(root: &Root, vbase: &str, dirs: &[OsString]) -> ApiResult<Dir> 
     Ok(dir)
 }
 
+/// The folder an upload to `dirs` below `vbase` goes to, or as much of the
+/// way there as exists already.
+pub fn nearest_dir(root: &Root, vbase: &str, dirs: &[OsString]) -> ApiResult<Dir> {
+    let mut names = names(vbase)?;
+    let mut dir = root.open_dir(&names)?;
+    for d in dirs {
+        names.push(d.clone());
+        match root.open_dir(&names) {
+            Ok(sub) => dir = sub,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(dir)
+}
+
 /// `name`, then `stem (1).ext`, `stem (2).ext`, ... (endless). The stem is
 /// shortened where the name would get too long.
 fn name_candidates(name: &OsStr) -> impl Iterator<Item = OsString> + '_ {
@@ -517,11 +533,7 @@ pub(crate) fn for_each(
 /// Delete `name` in `dir`, unless `task` is cancelled: then what is deleted
 /// by then is gone.
 pub(crate) fn remove(dir: &Dir, name: &OsStr, task: &Task) -> io::Result<()> {
-    dir.remove_while(name, &|| {
-        task.check()?;
-        task.entry_done();
-        Ok(())
-    })
+    dir.remove_while(name, &|| task.check(), &|| task.entry_done())
 }
 
 pub fn delete(root: &Root, paths: &[String], task: &Task) -> OpReport {

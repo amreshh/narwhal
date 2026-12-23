@@ -1,4 +1,4 @@
-//! Copies, moves and deletions, which run on the server as jobs. One that
+//! Copies, moves, deletions and restores, which run on the server as jobs. One that
 //! isn't over with the first answer is asked for until it ends, and shown
 //! above the status bar meanwhile. It goes on without this page: after a
 //! reload, the tab picks its jobs up again.
@@ -11,7 +11,7 @@ use crate::{
     util,
 };
 use leptos::{prelude::*, task::spawn_local};
-use narwhal_shared::{Job, OpReport};
+use narwhal_shared::{shown, vname, vparent, Job, OpReport};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 
@@ -39,13 +39,30 @@ pub struct What {
     doing: String,
     /// "Copied 3 items to “Photos”"
     done: String,
+    then: Then,
+}
+
+/// What to add to the message at the end.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Then {
+    Nothing,
+    /// Offer to put back what is in the Trash now.
+    Undo,
+    /// Say what was restored, and where to, if it was one item.
+    Restored,
 }
 
 /// Start a job with the request `start`, and see it through.
-pub fn run(st: AppState, doing: String, done: String, start: impl Future<Output = ApiResult<Job>> + 'static) {
+pub fn run(
+    st: AppState,
+    doing: String,
+    done: String,
+    then: Then,
+    start: impl Future<Output = ApiResult<Job>> + 'static,
+) {
     spawn_local(async move {
         match start.await {
-            Ok(job) => follow(st, What { id: job.id.clone(), doing, done }, Some(job)).await,
+            Ok(job) => follow(st, What { id: job.id.clone(), doing, done, then }, Some(job)).await,
             Err(e) => st.error(e),
         }
         st.refresh_all();
@@ -95,11 +112,19 @@ async fn follow(st: AppState, what: What, mut job: Option<Job>) {
 
 fn conclude(st: AppState, what: &What, job: &Job, report: &OpReport) {
     let text = match (report.cancelled, job.items) {
-        (false, _) => what.done.clone(),
+        (false, _) => match (what.then, report.ids.as_slice()) {
+            (Then::Restored, [one]) => {
+                format!("Restored “{}” to {}", shown(vname(one)), place_name(&vparent(one)))
+            }
+            _ => what.done.clone(),
+        },
         (true, 0 | 1) => format!("{}: cancelled", what.doing),
         (true, n) => format!("{}: cancelled after {} of {n}", what.doing, report.done),
     };
     st.report(report, Some(text));
+    if what.then == Then::Undo && report.errors.is_empty() && !report.ids.is_empty() {
+        st.undo.set(Some(report.ids.clone()));
+    }
 }
 
 fn show(st: AppState, what: &What, job: &Job) {
@@ -162,6 +187,10 @@ fn progress(job: &Job) -> String {
     if job.bytes > 0 {
         parts.push(util::format_size(job.bytes));
     }
+    if job.entries == 0 && job.bytes == 0 && job.items > 1 {
+        // Moves, which have nothing else to count.
+        parts.push(format!("{} of {} done", job.items_done, job.items));
+    }
     if job.entries > 0 {
         parts.push(format!("{} done", util::plural(job.entries as usize, "file", "files")));
     }
@@ -209,6 +238,7 @@ mod tests {
     #[test]
     fn progress_shows_what_there_is() {
         let job = |entries, bytes| Job { id: "1".into(), items: 1, items_done: 0, entries, bytes, report: None };
+        assert_eq!(progress(&Job { items: 9, items_done: 4, ..job(0, 0) }), "4 of 9 done");
         assert_eq!(progress(&job(0, 0)), "");
         assert_eq!(progress(&job(0, 2048)), "2.0 KiB");
         assert_eq!(progress(&job(1, 0)), "1 file done");

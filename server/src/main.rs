@@ -263,6 +263,7 @@ fn app(cfg: AppState, static_dir: &Path) -> Router {
         .route("/api/trash/purge", post(trash_purge))
         .route("/api/trash/empty", post(trash_empty))
         .route("/api/upload", put(upload))
+        .route("/api/upload/check", get(upload_check))
         .route("/api/jobs/{id}", get(job))
         .route("/api/jobs/{id}/cancel", post(job_cancel))
         .route("/api/{*rest}", any(|| async { ApiError::not_found("Unknown API endpoint") }))
@@ -535,6 +536,17 @@ struct UploadQuery {
 }
 
 #[derive(Deserialize)]
+struct UploadCheckQuery {
+    /// As for the upload itself.
+    #[serde(default = "root_path")]
+    path: String,
+    rel: String,
+    size: u64,
+    /// Given when an earlier attempt may have arrived.
+    sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct SearchQuery {
     #[serde(default = "root_path")]
     path: String,
@@ -581,7 +593,9 @@ impl FromRequestParts<AppState> for User {
     }
 }
 
-/// A line in the log about a change someone made. Text is written quoted and
+/// A line in the log about a change someone made. Write it where the change is
+/// made, on the blocking pool: a handler just ends when its client goes away,
+/// which the change doesn't. Text is written quoted and
 /// escaped, so a file name can't fake a line.
 macro_rules! activity {
     ($user:expr, $action:expr, $($fields:tt)*) => {
@@ -607,7 +621,7 @@ async fn run_job(
     let job = cfg.jobs.start(items.len(), move |id, task| {
         activity!(user, action, job = id, ?items, dest, "started");
         let r = work(&c.root, &items, task);
-        activity!(user, action, job = id, done = r.done, cancelled = r.cancelled, errors = ?r.errors, "ended");
+        activity!(user, action, job = id, done = r.done, cancelled = r.cancelled, ids = ?r.ids, errors = ?r.errors, "ended");
         r
     });
     job.wait(JOB_WAIT).await;
@@ -672,24 +686,32 @@ async fn size(State(cfg): State<AppState>, Query(q): Query<PathQuery>) -> ApiRes
 
 async fn mkdir(State(cfg): State<AppState>, user: User, Json(req): Json<CreateReq>) -> ApiResult<Json<String>> {
     ensure_writable(&cfg)?;
-    let path = blocking(move || fsops::create_dir(&cfg.root, &req)).await?;
-    activity!(user, "create folder", path, "done");
-    Ok(Json(path))
+    blocking(move || {
+        let path = fsops::create_dir(&cfg.root, &req)?;
+        activity!(user, "create folder", path, "done");
+        Ok(Json(path))
+    })
+    .await
 }
 
 async fn touch(State(cfg): State<AppState>, user: User, Json(req): Json<CreateReq>) -> ApiResult<Json<String>> {
     ensure_writable(&cfg)?;
-    let path = blocking(move || fsops::create_file(&cfg.root, &req)).await?;
-    activity!(user, "create file", path, "done");
-    Ok(Json(path))
+    blocking(move || {
+        let path = fsops::create_file(&cfg.root, &req)?;
+        activity!(user, "create file", path, "done");
+        Ok(Json(path))
+    })
+    .await
 }
 
 async fn rename(State(cfg): State<AppState>, user: User, Json(req): Json<RenameReq>) -> ApiResult<Json<String>> {
     ensure_writable(&cfg)?;
-    let from = req.path.clone();
-    let to = blocking(move || fsops::rename(&cfg.root, &req)).await?;
-    activity!(user, "rename", path = from, to, "done");
-    Ok(Json(to))
+    blocking(move || {
+        let to = fsops::rename(&cfg.root, &req)?;
+        activity!(user, "rename", path = req.path, to, "done");
+        Ok(Json(to))
+    })
+    .await
 }
 
 async fn delete(State(cfg): State<AppState>, user: User, Json(req): Json<DeleteReq>) -> ApiResult<Json<Job>> {
@@ -715,28 +737,14 @@ async fn trash_list(State(cfg): State<AppState>) -> ApiResult<Json<Vec<TrashItem
     blocking(move || trash::list(&cfg.root)).await.map(Json)
 }
 
-async fn trash_move(State(cfg): State<AppState>, user: User, Json(req): Json<DeleteReq>) -> ApiResult<Json<OpReport>> {
+async fn trash_move(State(cfg): State<AppState>, user: User, Json(req): Json<DeleteReq>) -> ApiResult<Json<Job>> {
     ensure_trash(&cfg)?;
-    blocking(move || {
-        let r = trash::trash(&cfg.root, &req.paths);
-        activity!(user, "trash", items = ?req.paths, ids = ?r.ids, done = r.done, errors = ?r.errors, "done");
-        Ok(Json(r))
-    })
-    .await
+    Ok(run_job(&cfg, user, "trash", req.paths, None, trash::trash).await)
 }
 
-async fn trash_restore(
-    State(cfg): State<AppState>,
-    user: User,
-    Json(req): Json<TrashReq>,
-) -> ApiResult<Json<OpReport>> {
+async fn trash_restore(State(cfg): State<AppState>, user: User, Json(req): Json<TrashReq>) -> ApiResult<Json<Job>> {
     ensure_trash(&cfg)?;
-    blocking(move || {
-        let r = trash::restore(&cfg.root, &req.ids);
-        activity!(user, "restore", items = ?req.ids, to = ?r.ids, done = r.done, errors = ?r.errors, "done");
-        Ok(Json(r))
-    })
-    .await
+    Ok(run_job(&cfg, user, "restore", req.ids, None, trash::restore).await)
 }
 
 async fn trash_purge(State(cfg): State<AppState>, user: User, Json(req): Json<TrashReq>) -> ApiResult<Json<Job>> {
@@ -823,6 +831,65 @@ impl Drop for TempGuard {
 /// How long an upload may go without receiving any data.
 const UPLOAD_STALL: std::time::Duration = std::time::Duration::from_secs(60);
 
+fn valid_sha256(raw: &str) -> ApiResult<String> {
+    let hex = raw.to_ascii_lowercase();
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(hex)
+    } else {
+        Err(ApiError::bad_request("Invalid checksum"))
+    }
+}
+
+fn ensure_within_limit(cfg: &Config, size: u64) -> ApiResult<()> {
+    if cfg.max_upload > 0 && size > cfg.max_upload {
+        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "The file is larger than the upload limit"));
+    }
+    Ok(())
+}
+
+/// Whether `size` more bytes fit where `dir` is. (Some volumes don't know.)
+fn ensure_space(dir: &Dir, size: u64) -> ApiResult<()> {
+    if fsops::disk_info(dir).is_some_and(|s| s.total > 0 && s.available < size) {
+        return Err(ApiError::new(StatusCode::INSUFFICIENT_STORAGE, "Not enough free space"));
+    }
+    Ok(())
+}
+
+/// Whether an upload could work, asked before its data is sent: an upload
+/// that is refused while the browser is still sending may look like a broken
+/// connection to it. With `sha256`, returns the file's virtual path if an
+/// earlier attempt did arrive.
+async fn upload_check(
+    State(cfg): State<AppState>,
+    Query(q): Query<UploadCheckQuery>,
+) -> ApiResult<Json<Option<String>>> {
+    ensure_writable(&cfg)?;
+    ensure_within_limit(&cfg, q.size)?;
+    let sha256 = q.sha256.as_deref().map(valid_sha256).transpose()?;
+    let (subdirs, name) = fsops::split_upload_path(&q.rel)?;
+    let subdirs: Vec<OsString> = subdirs.into_iter().map(OsString::from).collect();
+    blocking(move || {
+        if let Some(sha256) = sha256 {
+            let vdir = upload_dir(&q.path, &subdirs)?;
+            // Without its folder, it can't be there.
+            if let Ok(dir) = fsops::open_dir(&cfg.root, &vdir) {
+                if let Some(found) = fsops::find_identical(&dir, name.as_ref(), q.size, &sha256) {
+                    return Ok(Some(vjoin(&vdir, &fsops::encode_name(&found))));
+                }
+            }
+        }
+        ensure_space(&fsops::nearest_dir(&cfg.root, &q.path, &subdirs)?, q.size)?;
+        Ok(None)
+    })
+    .await
+    .map(Json)
+}
+
+/// The virtual path of the folder `subdirs` below `base`.
+fn upload_dir(base: &str, subdirs: &[OsString]) -> ApiResult<String> {
+    Ok(subdirs.iter().fold(fsops::normalize_virtual(base)?, |acc, d| vjoin(&acc, &fsops::encode_name(d))))
+}
+
 /// Uploads one file sent as the raw request body, and only puts it in place
 /// if it arrived complete: the size and SHA-256 the client announced must
 /// match what was received. Until then it is a hidden temp file, which is
@@ -838,27 +905,27 @@ async fn upload(
     use sha2::{Digest, Sha256};
 
     ensure_writable(&cfg)?;
-    let expected = q.sha256.to_ascii_lowercase();
-    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ApiError::bad_request("Invalid checksum"));
-    }
-    if cfg.max_upload > 0 && q.size > cfg.max_upload {
-        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "The file is larger than the upload limit"));
-    }
+    let expected = valid_sha256(&q.sha256)?;
+    ensure_within_limit(&cfg, q.size)?;
     let (subdirs, name) = fsops::split_upload_path(&q.rel)?;
     let subdirs: Vec<OsString> = subdirs.into_iter().map(OsString::from).collect();
-    let vdir = subdirs.iter().fold(fsops::normalize_virtual(&q.path)?, |acc, d| vjoin(&acc, &fsops::encode_name(d)));
+    let vdir = upload_dir(&q.path, &subdirs)?;
     let base = q.path.clone();
     let dir = Arc::new(blocking(move || fsops::make_dirs(&cfg.root, &base, &subdirs)).await?);
+    if q.retry {
+        // Before looking for space, which the finished file may have taken.
+        let (d, name, sha256) = (dir.clone(), name.clone(), expected.clone());
+        let found = blocking(move || Ok(fsops::find_identical(&d, name.as_ref(), q.size, &sha256))).await?;
+        if let Some(found) = found {
+            return Ok(Json(vjoin(&vdir, &fsops::encode_name(&found))));
+        }
+    }
     let d = dir.clone();
     // The guard is made along with the file: if the client goes away before
     // this returns, dropping the result deletes the file.
     let size = q.size;
     let (file, tmp, mut guard) = blocking(move || {
-        // Say so now, not when the disk is full. (Some volumes don't know.)
-        if fsops::disk_info(&d).is_some_and(|s| s.total > 0 && s.available < size) {
-            return Err(ApiError::new(StatusCode::INSUFFICIENT_STORAGE, "Not enough free space"));
-        }
+        ensure_space(&d, size)?; // Say so now, not when the disk is full.
         let (file, tmp) = fsops::create_temp(&d)?;
         let guard = TempGuard { dir: d, name: Some(tmp.clone()) };
         Ok((file, tmp, guard))
@@ -894,24 +961,28 @@ async fn upload(
     file.sync_all().await?;
     drop(file);
 
-    let final_name = blocking(move || {
+    let path = blocking(move || {
         let name = OsString::from(name);
+        let vpath = |name: &OsString| vjoin(&vdir, &fsops::encode_name(name));
+        // The earlier attempt may have been finishing until now.
         let existing = if q.retry { fsops::find_identical(&dir, &name, size, &expected) } else { None };
-        let got = match existing {
+        let path = match existing {
             Some(existing) => {
                 let _ = dir.unlink(&tmp);
-                existing
+                vpath(&existing)
             }
             // Never replaces an existing file, even one created meanwhile.
-            None => fsops::rename_unique(&dir, &tmp, &dir, &name)?,
+            None => {
+                let path = vpath(&fsops::rename_unique(&dir, &tmp, &dir, &name)?);
+                activity!(user, "upload", path, size, "done");
+                path
+            }
         };
         dir.sync()?; // The name; the content is synced already.
-        Ok(got)
+        Ok(path)
     })
     .await?;
     guard.name = None;
-    let path = vjoin(&vdir, &fsops::encode_name(&final_name));
-    activity!(user, "upload", path, size, "done");
     Ok(Json(path))
 }
 
@@ -1274,6 +1345,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn uploads_can_be_checked_first() {
+        let s = Server::with(|c| c.max_upload = u64::MAX / 2);
+        let check = |rel: &str, size: u64, more: String| {
+            let uri = format!("/api/upload/check?path=/docs&rel={rel}&size={size}{more}");
+            let s = &s;
+            async move {
+                let r = s.get(&uri, &[]).await;
+                (r.status, serde_json::from_slice::<Option<String>>(&r.body).ok().flatten())
+            }
+        };
+        assert_eq!(check("new/deep/x", 5, String::new()).await, (StatusCode::OK, None));
+        assert_eq!(s.docs(), ["a.txt"], "a check creates nothing");
+        assert_eq!(check("x", u64::MAX / 2, String::new()).await.0, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(check("new/x", u64::MAX / 2, String::new()).await.0, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(check("x", u64::MAX, String::new()).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(check("../x", 5, String::new()).await.0, StatusCode::BAD_REQUEST);
+        // Did an earlier attempt arrive?
+        let sha = |b: &[u8]| format!("&sha256={}", fsops::hex(&Sha256::digest(b)));
+        assert_eq!(check("a.txt", 5, sha(b"hello")).await, (StatusCode::OK, Some("/docs/a.txt".into())));
+        assert_eq!(check("a.txt", 5, sha(b"other")).await, (StatusCode::OK, None));
+        assert_eq!(check("new/a.txt", 5, sha(b"hello")).await, (StatusCode::OK, None));
+    }
+
+    /// Its data isn't needed again, nor space for it.
+    #[tokio::test]
+    async fn a_retry_finds_the_file_before_anything_else() {
+        let s = Server::new();
+        let body = Body::from_stream(stream::pending::<Result<Bytes, std::io::Error>>());
+        assert_eq!(s.put("a.txt&retry=true", b"hello", body).await.path(), "/docs/a.txt");
+        assert_eq!(s.docs(), ["a.txt"]);
+    }
+
+    #[tokio::test]
     async fn long_operations_are_jobs() {
         let s = Server::new();
         let post = |uri: &str, body: &str| {
@@ -1302,7 +1406,10 @@ mod tests {
         let nowhere = r#"{"paths":["/docs/a.txt"],"dest":"/none","op":"move"}"#;
         assert_eq!(post("/api/transfer", nowhere).await.status, StatusCode::NOT_FOUND);
 
-        assert_eq!(post("/api/trash", r#"{"paths":["/a.txt"]}"#).await.status, StatusCode::OK);
+        let trashed = job(post("/api/trash", r#"{"paths":["/a.txt"]}"#).await).report.unwrap().ids;
+        let ids = serde_json::json!({ "ids": trashed }).to_string();
+        assert_eq!(job(post("/api/trash/restore", &ids).await).report.unwrap().ids, ["/a.txt"]);
+        assert_eq!(job(post("/api/trash", r#"{"paths":["/a.txt"]}"#).await).items_done, 1);
         assert_eq!(job(post("/api/trash/empty", "").await).report.unwrap().done, 1);
         assert_eq!(job(post("/api/delete", r#"{"paths":["/docs"]}"#).await).entries, 2);
         assert!(!s.tmp.path().join("docs").exists());

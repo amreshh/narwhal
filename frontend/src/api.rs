@@ -4,8 +4,8 @@
 use crate::upload::Cancel;
 use gloo_net::http::{Request, Response};
 use narwhal_shared::{
-    CreateReq, DeleteReq, Entry, ErrorBody, Info, Job, Listing, OpReport, RenameReq, SearchReport, SizeReport,
-    TransferOp, TransferReq, TrashItem, TrashReq,
+    CreateReq, DeleteReq, Entry, ErrorBody, Info, Job, Listing, RenameReq, SearchReport, SizeReport, TransferOp,
+    TransferReq, TrashItem, TrashReq,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::{cell::Cell, rc::Rc};
@@ -112,12 +112,12 @@ pub async fn trash_list() -> ApiResult<Vec<TrashItem>> {
 }
 
 /// Move items to the Trash; the report's `ids` are their Trash ids.
-pub async fn trash(paths: Vec<String>) -> ApiResult<OpReport> {
+pub async fn trash(paths: Vec<String>) -> ApiResult<Job> {
     post("api/trash", &DeleteReq { paths }).await
 }
 
 /// Put Trash items back; the report's `ids` are the restored paths.
-pub async fn trash_restore(ids: Vec<String>) -> ApiResult<OpReport> {
+pub async fn trash_restore(ids: Vec<String>) -> ApiResult<Job> {
     post("api/trash/restore", &TrashReq { ids }).await
 }
 
@@ -173,6 +173,20 @@ pub enum SendError {
     Fatal(String),
     /// The user cancelled it.
     Cancelled,
+}
+
+/// Ask whether an upload could work before sending its data: refused in the
+/// middle of that, it may look like a broken connection, which is retried.
+/// With the checksum, returns the file's path if an earlier attempt arrived.
+pub async fn check_upload(dir: &str, rel: &str, size: f64, sha256: Option<&str>) -> Result<Option<String>, SendError> {
+    let sha256 = sha256.map(|s| format!("&sha256={s}")).unwrap_or_default();
+    let url = format!("api/upload/check?path={}&rel={}&size={}{sha256}", enc(dir), enc(rel), size as u64);
+    // Anything else is for the upload itself to find out.
+    let Ok(resp) = Request::get(&url).send().await else { return Ok(None) };
+    match resp.status() {
+        413 | 507 => Err(SendError::Fatal(parse::<Option<String>>(resp).await.err().unwrap_or_default())),
+        _ => Ok(parse(resp).await.unwrap_or(None)),
+    }
 }
 
 /// How long an upload may go without progress before it is given up on.

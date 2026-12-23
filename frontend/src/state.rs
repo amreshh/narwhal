@@ -3,7 +3,7 @@
 pub use crate::upload::FileState;
 use crate::{
     api,
-    jobs::{self, Running},
+    jobs::{self, Running, Then},
     util,
 };
 use futures::future::{abortable, AbortHandle};
@@ -1025,7 +1025,7 @@ impl AppState {
         };
         let what = format!("{} to {}", util::plural(paths.len(), "item", "items"), place_name(&dest));
         let start = async move { api::transfer(paths, &dest, op).await };
-        jobs::run(*self, format!("{doing} {what}"), format!("{done} {what}"), start);
+        jobs::run(*self, format!("{doing} {what}"), format!("{done} {what}"), Then::Nothing, start);
     }
 
     /// Delete key: move to the Trash, or ask first when there is no Trash
@@ -1054,20 +1054,8 @@ impl AppState {
     }
 
     pub fn move_to_trash(&self, paths: Vec<String>) {
-        let st = *self;
-        spawn_local(async move {
-            match api::trash(paths).await {
-                Ok(rep) => {
-                    let n = rep.done as usize;
-                    st.report(&rep, Some(format!("Moved {} to the Trash", util::plural(n, "item", "items"))));
-                    if rep.errors.is_empty() && n > 0 {
-                        st.undo.set(Some(rep.ids));
-                    }
-                }
-                Err(e) => st.error(e),
-            }
-            st.refresh_all();
-        });
+        let what = format!("{} to the Trash", util::plural(paths.len(), "item", "items"));
+        jobs::run(*self, format!("Moving {what}"), format!("Moved {what}"), Then::Undo, api::trash(paths));
     }
 
     /// Put Trash items back where they came from.
@@ -1075,34 +1063,23 @@ impl AppState {
         if ids.is_empty() {
             return;
         }
-        let st = *self;
-        spawn_local(async move {
-            match api::trash_restore(ids).await {
-                Ok(rep) => {
-                    let msg = match rep.ids.as_slice() {
-                        [one] => format!("Restored “{}” to {}", shown(vname(one)), place_name(&vparent(one))),
-                        _ => format!("Restored {}", util::plural(rep.done as usize, "item", "items")),
-                    };
-                    st.report(&rep, Some(msg));
-                }
-                Err(e) => st.error(e),
-            }
-            st.refresh_all();
-        });
+        let what = util::plural(ids.len(), "item", "items");
+        let start = api::trash_restore(ids);
+        jobs::run(*self, format!("Restoring {what}"), format!("Restored {what}"), Then::Restored, start);
     }
 
     pub fn purge(&self, ids: Vec<String>) {
         let what = util::plural(ids.len(), "item", "items");
-        jobs::run(*self, format!("Deleting {what}"), format!("Deleted {what}"), api::trash_purge(ids));
+        jobs::run(*self, format!("Deleting {what}"), format!("Deleted {what}"), Then::Nothing, api::trash_purge(ids));
     }
 
     pub fn empty_trash(&self) {
-        jobs::run(*self, "Emptying the Trash".into(), "Emptied the Trash".into(), api::trash_empty());
+        jobs::run(*self, "Emptying the Trash".into(), "Emptied the Trash".into(), Then::Nothing, api::trash_empty());
     }
 
     pub fn delete(&self, paths: Vec<String>) {
         let what = util::plural(paths.len(), "item", "items");
-        jobs::run(*self, format!("Deleting {what}"), format!("Deleted {what}"), api::delete(paths));
+        jobs::run(*self, format!("Deleting {what}"), format!("Deleted {what}"), Then::Nothing, api::delete(paths));
     }
 
     pub fn mkdir(&self, i: usize, name: String) {

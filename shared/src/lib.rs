@@ -167,6 +167,10 @@ pub struct TrashItem {
     pub entry: Entry,
     /// When it was deleted, seconds since the Unix epoch.
     pub deleted: i64,
+    /// Deleting it for good was cut off: only a part is left, which can't be
+    /// restored.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
