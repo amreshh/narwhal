@@ -9,7 +9,7 @@ use crate::{
     util::{self, format_date, size_text},
 };
 use leptos::{ev, prelude::*};
-use narwhal_shared::{vparent, TrashItem};
+use narwhal_shared::{shown, vparent, TrashItem};
 use std::collections::HashSet;
 
 fn items(st: AppState) -> Vec<TrashItem> {
@@ -194,7 +194,7 @@ fn TrashRow(idx: usize, pos: usize, item: TrashItem) -> impl IntoView {
     let origin_label = if origin == "/" {
         st.info.with_untracked(|i| i.as_ref().map(|i| i.name.clone())).unwrap_or("/".into())
     } else {
-        origin.clone()
+        shown(&origin)
     };
     view! {
         <div
@@ -205,7 +205,7 @@ fn TrashRow(idx: usize, pos: usize, item: TrashItem) -> impl IntoView {
             class:dim={e.hidden}
             aria-selected=move || if selected() { "true" } else { "false" }
             data-pos=pos.to_string()
-            title=format!("{} — double-click to restore", e.path)
+            title=format!("{} — double-click to restore", shown(&e.path))
             on:click=on_click
             on:dblclick=on_dbl
             on:contextmenu=on_menu
@@ -216,7 +216,7 @@ fn TrashRow(idx: usize, pos: usize, item: TrashItem) -> impl IntoView {
             <div class="label">
                 <span class="name">{e.name.clone()}</span>
             </div>
-            <span class="col where" title=origin>
+            <span class="col where" title=shown(&origin)>
                 {origin_label}
             </span>
             <span class="col date">{format_date(item.deleted)}</span>
