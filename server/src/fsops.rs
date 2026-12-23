@@ -1384,8 +1384,12 @@ mod tests {
         // The source stays if it can't be copied as a whole.
         let sub = open_dir(&root, "/to/docs/sub").unwrap();
         rustix::fs::mknodat(&sub, "pipe", FileType::Fifo, rustix::fs::Mode::from_raw_mode(0o644), 0).unwrap();
-        assert!(move_across(root.dir(), os("to"), &sub).is_err());
+        // Not into "to" itself: only `transfer_one` refuses that, and the copy
+        // could go on copying itself until the disk is full.
+        fs::create_dir(path.join("other")).unwrap();
+        assert!(move_across(root.dir(), os("to"), &open_dir(&root, "/other").unwrap()).is_err());
         assert!(path.join("to/docs/sub/b.txt").exists());
+        assert_eq!(fs::read_dir(path.join("other")).unwrap().count(), 0);
     }
 
     #[test]
